@@ -9,6 +9,7 @@
 #include <sstream>
 #include <regex>
 #include <algorithm>
+#include <cmath>
 #include "hybridDB.h"
 #include "bitmapFilter.h"
 #include "euclidDistance.h"
@@ -17,10 +18,107 @@
 // Row type: column_name → optional value (nullopt = NULL)
 using Row = std::unordered_map<std::string, std::optional<std::string>>;
 
+// Evaluate a built-in function call against a row (standalone version for WHERE evaluation)
+inline std::string evaluate_builtin_function(const Row& row, const FunctionCall& fc) {
+    // Resolve arguments
+    std::vector<std::string> resolved;
+    for (size_t i = 0; i < fc.args.size(); i++) {
+        if (fc.arg_is_literal[i]) {
+            resolved.push_back(fc.args[i] == "__NULL__" ? "" : fc.args[i]);
+        } else {
+            auto it = row.find(fc.args[i]);
+            if (it != row.end() && it->second.has_value()) {
+                resolved.push_back(it->second.value());
+            } else {
+                resolved.push_back("");
+            }
+        }
+    }
+
+    if (fc.func_name == "UPPER") {
+        if (resolved.empty()) return "";
+        std::string s = resolved[0];
+        std::transform(s.begin(), s.end(), s.begin(), ::toupper);
+        return s;
+    }
+    if (fc.func_name == "LOWER") {
+        if (resolved.empty()) return "";
+        std::string s = resolved[0];
+        std::transform(s.begin(), s.end(), s.begin(), ::tolower);
+        return s;
+    }
+    if (fc.func_name == "LENGTH") {
+        return resolved.empty() ? "0" : std::to_string(resolved[0].size());
+    }
+    if (fc.func_name == "SUBSTRING") {
+        if (resolved.size() < 3) return "";
+        std::string str = resolved[0];
+        int start = std::stoi(resolved[1]) - 1;
+        int len = std::stoi(resolved[2]);
+        if (start < 0) start = 0;
+        if (start >= (int)str.size()) return "";
+        return str.substr(start, len);
+    }
+    if (fc.func_name == "TRIM") {
+        if (resolved.empty()) return "";
+        std::string s = resolved[0];
+        size_t start = s.find_first_not_of(" \t\n\r");
+        size_t end = s.find_last_not_of(" \t\n\r");
+        if (start == std::string::npos) return "";
+        return s.substr(start, end - start + 1);
+    }
+    if (fc.func_name == "CONCAT") {
+        std::string result;
+        for (const auto& a : resolved) result += a;
+        return result;
+    }
+    if (fc.func_name == "ABS" || fc.func_name == "ROUND" || fc.func_name == "CEIL" || fc.func_name == "FLOOR") {
+        if (resolved.empty()) return "";
+        try {
+            double v = std::stod(resolved[0]);
+            if (fc.func_name == "ABS") v = std::abs(v);
+            else if (fc.func_name == "ROUND") v = std::round(v);
+            else if (fc.func_name == "CEIL") v = std::ceil(v);
+            else if (fc.func_name == "FLOOR") v = std::floor(v);
+            std::string s = std::to_string(v);
+            if (s.find('.') != std::string::npos) {
+                s.erase(s.find_last_not_of('0') + 1);
+                if (s.back() == '.') s.pop_back();
+            }
+            return s;
+        } catch (...) { return ""; }
+    }
+    if (fc.func_name == "COALESCE") {
+        for (size_t i = 0; i < fc.args.size(); i++) {
+            if (fc.arg_is_literal[i]) {
+                if (fc.args[i] != "__NULL__") return resolved[i];
+            } else {
+                auto it = row.find(fc.args[i]);
+                if (it != row.end() && it->second.has_value()) return it->second.value();
+            }
+        }
+        return "";
+    }
+    return "";
+}
+
 // --- Unified WHERE evaluation ---
 // Evaluates a single WhereCondition against a row.
 // Returns true if the condition is satisfied.
 inline bool evaluate_condition(const Row& row, const WhereCondition& cond) {
+    // If column side is a function, evaluate it and use the result as the value
+    if (cond.has_function && cond.where_function) {
+        std::string func_val = evaluate_builtin_function(row, *cond.where_function);
+        // Build a temporary condition with the resolved value
+        WhereCondition resolved_cond = cond;
+        resolved_cond.has_function = false;
+        resolved_cond.column = "__func_result__";
+        // Create a temporary row with the function result
+        Row temp_row = row;
+        temp_row["__func_result__"] = func_val;
+        return evaluate_condition(temp_row, resolved_cond);
+    }
+
     // IS NULL / IS NOT NULL
     if (cond.op == "IS") {
         auto it = row.find(cond.column);
@@ -155,6 +253,7 @@ class Table {
         // Constraint tracking
         std::unordered_set<std::string> pk_values;  // primary key uniqueness
         std::unordered_map<std::string, std::unordered_set<std::string>> unique_values; // col → values
+        std::unordered_map<std::string, int> auto_increment_counters; // col → next value
 
         // Find the primary key column index (-1 if none)
         int pk_column_index() const {
@@ -169,6 +268,13 @@ class Table {
 
         Table(const std::string& name, const std::vector<ColumnDef>& schema)
             : name(name), schema(schema) {
+            // Initialize auto-increment counters
+            for (const auto& col : schema) {
+                if (col.auto_increment) {
+                    auto_increment_counters[col.name] = 1;
+                }
+            }
+
             // Find the VECTOR column if one exists
             for (const auto& col : schema) {
                 if (col.type == "VECTOR") {
@@ -206,9 +312,27 @@ class Table {
 
         // INSERT — add a row to the table
         // values: parallel to schema columns. "__NULL__" means NULL, "__DEFAULT__" means use default.
-        void insert_row(const std::vector<std::optional<std::string>>& values) {
+        void insert_row(std::vector<std::optional<std::string>> values) {
             if (values.size() != schema.size()) {
                 throw std::runtime_error("Value count doesn't match column count");
+            }
+
+            // Auto-increment: replace NULL/DEFAULT with next counter value
+            for (size_t i = 0; i < schema.size(); i++) {
+                if (schema[i].auto_increment && auto_increment_counters.count(schema[i].name)) {
+                    if (!values[i].has_value() || values[i].value() == "__NULL__" || values[i].value() == "__DEFAULT__") {
+                        values[i] = std::to_string(auto_increment_counters[schema[i].name]);
+                        auto_increment_counters[schema[i].name]++;
+                    } else {
+                        // If an explicit value is provided, update counter to stay ahead
+                        try {
+                            int v = std::stoi(values[i].value());
+                            if (v >= auto_increment_counters[schema[i].name]) {
+                                auto_increment_counters[schema[i].name] = v + 1;
+                            }
+                        } catch (...) {}
+                    }
+                }
             }
 
             Row row;
@@ -241,6 +365,20 @@ class Table {
                         for (char& c : upper) c = std::toupper(c);
                         if (upper != "TRUE" && upper != "FALSE" && upper != "1" && upper != "0") {
                             throw std::runtime_error("Error: invalid BOOLEAN value '" + val.value() + "' for column '" + col_def.name + "'");
+                        }
+                    } else if (col_def.type == "DATE") {
+                        const std::string& dv = val.value();
+                        if (dv.size() != 10 || dv[4] != '-' || dv[7] != '-') {
+                            throw std::runtime_error("Error: invalid DATE value '" + dv + "' for column '" + col_def.name + "' (expected YYYY-MM-DD)");
+                        }
+                    } else if (col_def.type == "TIMESTAMP") {
+                        const std::string& tv = val.value();
+                        if (tv.size() != 19 || tv[4] != '-' || tv[7] != '-' || tv[10] != ' ' || tv[13] != ':' || tv[16] != ':') {
+                            throw std::runtime_error("Error: invalid TIMESTAMP value '" + tv + "' for column '" + col_def.name + "' (expected YYYY-MM-DD HH:MM:SS)");
+                        }
+                    } else if (col_def.type == "VARCHAR") {
+                        if (col_def.varchar_max_len > 0 && (int)val.value().size() > col_def.varchar_max_len) {
+                            throw std::runtime_error("Error: value exceeds VARCHAR(" + std::to_string(col_def.varchar_max_len) + ") limit for column '" + col_def.name + "'");
                         }
                     }
                 }

@@ -58,7 +58,11 @@ class Lexer {
                 "ALTER", "ADD", "COLUMN",
                 "UNIQUE", "CHECK", "DEFAULT",
                 "PRIMARY", "KEY", "FOREIGN", "REFERENCES",
-                "CASE", "WHEN", "THEN", "ELSE", "END"
+                "CASE", "WHEN", "THEN", "ELSE", "END",
+                // Phase 16 additions
+                "DATE", "TIMESTAMP", "VARCHAR", "AUTO_INCREMENT",
+                "UPPER", "LOWER", "LENGTH", "SUBSTRING", "TRIM",
+                "CONCAT", "ABS", "ROUND", "CEIL", "FLOOR", "COALESCE"
             };
             return kw;
         }

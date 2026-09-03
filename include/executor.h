@@ -74,7 +74,10 @@ class Executor {
                 result += stmt.columns[i].name + " " + stmt.columns[i].type;
                 if (stmt.columns[i].type == "VECTOR") {
                     result += "(" + std::to_string(stmt.columns[i].vector_dims) + ")";
+                } else if (stmt.columns[i].type == "VARCHAR" && stmt.columns[i].varchar_max_len > 0) {
+                    result += "(" + std::to_string(stmt.columns[i].varchar_max_len) + ")";
                 }
+                if (stmt.columns[i].auto_increment) result += " AUTO_INCREMENT";
                 if (stmt.columns[i].primary_key) result += " PRIMARY KEY";
                 if (stmt.columns[i].not_null && !stmt.columns[i].primary_key) result += " NOT NULL";
                 if (stmt.columns[i].unique) result += " UNIQUE";
@@ -221,6 +224,127 @@ class Executor {
             return output;
         }
 
+        // Evaluate a built-in function call against a row
+        static std::optional<std::string> evaluate_function(const Row& row, const FunctionCall& fc) {
+            // Resolve arguments: column refs become values, literals stay as-is
+            std::vector<std::string> resolved;
+            for (size_t i = 0; i < fc.args.size(); i++) {
+                if (fc.arg_is_literal[i]) {
+                    if (fc.args[i] == "__NULL__") {
+                        resolved.push_back("");
+                    } else {
+                        resolved.push_back(fc.args[i]);
+                    }
+                } else {
+                    auto it = row.find(fc.args[i]);
+                    if (it != row.end() && it->second.has_value()) {
+                        resolved.push_back(it->second.value());
+                    } else {
+                        resolved.push_back("");
+                    }
+                }
+            }
+
+            if (fc.func_name == "UPPER") {
+                if (resolved.empty()) return std::nullopt;
+                std::string s = resolved[0];
+                std::transform(s.begin(), s.end(), s.begin(), ::toupper);
+                return s;
+            }
+            if (fc.func_name == "LOWER") {
+                if (resolved.empty()) return std::nullopt;
+                std::string s = resolved[0];
+                std::transform(s.begin(), s.end(), s.begin(), ::tolower);
+                return s;
+            }
+            if (fc.func_name == "LENGTH") {
+                if (resolved.empty()) return std::nullopt;
+                return std::to_string(resolved[0].size());
+            }
+            if (fc.func_name == "SUBSTRING") {
+                if (resolved.size() < 3) return std::nullopt;
+                std::string str = resolved[0];
+                int start = std::stoi(resolved[1]) - 1; // 1-indexed
+                int len = std::stoi(resolved[2]);
+                if (start < 0) start = 0;
+                if (start >= (int)str.size()) return "";
+                return str.substr(start, len);
+            }
+            if (fc.func_name == "TRIM") {
+                if (resolved.empty()) return std::nullopt;
+                std::string s = resolved[0];
+                size_t start = s.find_first_not_of(" \t\n\r");
+                size_t end = s.find_last_not_of(" \t\n\r");
+                if (start == std::string::npos) return "";
+                return s.substr(start, end - start + 1);
+            }
+            if (fc.func_name == "CONCAT") {
+                std::string result;
+                for (const auto& a : resolved) result += a;
+                return result;
+            }
+            if (fc.func_name == "ABS") {
+                if (resolved.empty()) return std::nullopt;
+                try {
+                    double v = std::abs(std::stod(resolved[0]));
+                    std::string s = std::to_string(v);
+                    if (s.find('.') != std::string::npos) {
+                        s.erase(s.find_last_not_of('0') + 1);
+                        if (s.back() == '.') s.pop_back();
+                    }
+                    return s;
+                } catch (...) { return std::nullopt; }
+            }
+            if (fc.func_name == "ROUND") {
+                if (resolved.empty()) return std::nullopt;
+                try {
+                    double v = std::round(std::stod(resolved[0]));
+                    std::string s = std::to_string(v);
+                    if (s.find('.') != std::string::npos) {
+                        s.erase(s.find_last_not_of('0') + 1);
+                        if (s.back() == '.') s.pop_back();
+                    }
+                    return s;
+                } catch (...) { return std::nullopt; }
+            }
+            if (fc.func_name == "CEIL") {
+                if (resolved.empty()) return std::nullopt;
+                try {
+                    double v = std::ceil(std::stod(resolved[0]));
+                    std::string s = std::to_string(v);
+                    if (s.find('.') != std::string::npos) {
+                        s.erase(s.find_last_not_of('0') + 1);
+                        if (s.back() == '.') s.pop_back();
+                    }
+                    return s;
+                } catch (...) { return std::nullopt; }
+            }
+            if (fc.func_name == "FLOOR") {
+                if (resolved.empty()) return std::nullopt;
+                try {
+                    double v = std::floor(std::stod(resolved[0]));
+                    std::string s = std::to_string(v);
+                    if (s.find('.') != std::string::npos) {
+                        s.erase(s.find_last_not_of('0') + 1);
+                        if (s.back() == '.') s.pop_back();
+                    }
+                    return s;
+                } catch (...) { return std::nullopt; }
+            }
+            if (fc.func_name == "COALESCE") {
+                for (size_t i = 0; i < fc.args.size(); i++) {
+                    if (fc.arg_is_literal[i]) {
+                        if (fc.args[i] != "__NULL__") return resolved[i];
+                    } else {
+                        auto it = row.find(fc.args[i]);
+                        if (it != row.end() && it->second.has_value()) return it->second.value();
+                    }
+                }
+                return std::nullopt;
+            }
+            return std::nullopt;
+        }
+
         // Evaluate an expression for a row (arithmetic, CASE, etc.)
         static std::optional<std::string> evaluate_expr(const Row& row, const SelectExprItem& expr) {
             if (expr.kind == SelectExprItem::Kind::ARITHMETIC) {
@@ -267,6 +391,10 @@ class Executor {
                     if (s.back() == '.') s.pop_back();
                 }
                 return s;
+            }
+
+            if (expr.kind == SelectExprItem::Kind::FUNCTION) {
+                return evaluate_function(row, expr.function);
             }
 
             if (expr.kind == SelectExprItem::Kind::CASE_EXPR) {
@@ -359,7 +487,8 @@ class Executor {
                 // Also need all cols if we have expressions (arithmetic, CASE)
                 for (const auto& expr : stmt.select_exprs) {
                     if (expr.kind == SelectExprItem::Kind::ARITHMETIC ||
-                        expr.kind == SelectExprItem::Kind::CASE_EXPR) {
+                        expr.kind == SelectExprItem::Kind::CASE_EXPR ||
+                        expr.kind == SelectExprItem::Kind::FUNCTION) {
                         need_all_cols = true;
                         break;
                     }
@@ -494,7 +623,8 @@ class Executor {
                                 }
                             }
                         } else if (expr.kind == SelectExprItem::Kind::ARITHMETIC ||
-                                   expr.kind == SelectExprItem::Kind::CASE_EXPR) {
+                                   expr.kind == SelectExprItem::Kind::CASE_EXPR ||
+                                   expr.kind == SelectExprItem::Kind::FUNCTION) {
                             // Evaluate against first row of group
                             result_row[display] = evaluate_expr(group_rows[0], expr);
                         }
@@ -515,12 +645,13 @@ class Executor {
                 }
             }
 
-            // --- Evaluate expressions (arithmetic, CASE) for non-aggregate queries ---
+            // --- Evaluate expressions (arithmetic, CASE, FUNCTION) for non-aggregate queries ---
             if (!stmt.has_aggregates && stmt.group_by_columns.empty()) {
                 bool has_exprs = false;
                 for (const auto& expr : stmt.select_exprs) {
                     if (expr.kind == SelectExprItem::Kind::ARITHMETIC ||
-                        expr.kind == SelectExprItem::Kind::CASE_EXPR) {
+                        expr.kind == SelectExprItem::Kind::CASE_EXPR ||
+                        expr.kind == SelectExprItem::Kind::FUNCTION) {
                         has_exprs = true;
                         break;
                     }
@@ -530,7 +661,8 @@ class Executor {
                         for (size_t i = 0; i < stmt.select_exprs.size(); i++) {
                             const auto& expr = stmt.select_exprs[i];
                             if (expr.kind == SelectExprItem::Kind::ARITHMETIC ||
-                                expr.kind == SelectExprItem::Kind::CASE_EXPR) {
+                                expr.kind == SelectExprItem::Kind::CASE_EXPR ||
+                                expr.kind == SelectExprItem::Kind::FUNCTION) {
                                 row[stmt.columns[i]] = evaluate_expr(row, expr);
                             }
                         }
@@ -688,7 +820,10 @@ class Executor {
                 output += "  " + col.name + " " + col.type;
                 if (col.type == "VECTOR") {
                     output += "(" + std::to_string(col.vector_dims) + ")";
+                } else if (col.type == "VARCHAR" && col.varchar_max_len > 0) {
+                    output += "(" + std::to_string(col.varchar_max_len) + ")";
                 }
+                if (col.auto_increment) output += " AUTO_INCREMENT";
                 if (col.primary_key) output += " PRIMARY KEY";
                 if (col.not_null && !col.primary_key) output += " NOT NULL";
                 if (col.unique) output += " UNIQUE";

@@ -7,12 +7,20 @@
 #include "lexer.h"
 
 // Shared by SELECT, DELETE, UPDATE — any statement with WHERE
+// Forward-declare for subquery support
+struct SelectStatement;
+struct FunctionCall;
+
 struct WhereCondition {
     std::string column;
     std::string op;       // "=", ">", "<", ">=", "<=", "!=", "IS", "IS NOT", "LIKE", "IN", "BETWEEN"
     std::string value;
     std::vector<std::string> in_values;  // for IN (v1, v2, ...)
     std::string value2;                  // for BETWEEN v1 AND v2 (value2 = upper bound)
+    bool has_function = false;
+    std::shared_ptr<FunctionCall> where_function;  // function on the column side
+    bool has_subquery = false;
+    std::shared_ptr<SelectStatement> subquery;     // for IN (SELECT ...)
 };
 
 // WhereExpr — tree structure for AND/OR/NOT
@@ -56,9 +64,16 @@ struct AggregateExpr {
     bool distinct = false; // COUNT(DISTINCT col)
 };
 
+// Built-in function call: UPPER(col), LENGTH(col), SUBSTRING(col, 1, 3), etc.
+struct FunctionCall {
+    std::string func_name;
+    std::vector<std::string> args;
+    std::vector<bool> arg_is_literal; // true = literal, false = column ref
+};
+
 // Expression in SELECT list — plain column, aggregate, or arithmetic
 struct SelectExprItem {
-    enum class Kind { COLUMN, AGGREGATE, ARITHMETIC, CASE_EXPR };
+    enum class Kind { COLUMN, AGGREGATE, ARITHMETIC, CASE_EXPR, FUNCTION };
     Kind kind = Kind::COLUMN;
 
     // For COLUMN
@@ -71,6 +86,9 @@ struct SelectExprItem {
     std::string arith_left;
     std::string arith_op;  // +, -, *, /
     std::string arith_right;
+
+    // For FUNCTION
+    FunctionCall function;
 
     // For CASE
     struct CaseWhen {
@@ -137,6 +155,8 @@ struct ColumnDef {
     std::string name;
     std::string type;
     int vector_dims = 0;  // only used when type == "VECTOR"
+    int varchar_max_len = 0;  // only used when type == "VARCHAR"
+    bool auto_increment = false;
 
     // Constraints
     bool primary_key = false;
@@ -298,7 +318,16 @@ class Parser {
 
             // Regular condition: column op value / IS NULL / IS NOT NULL / LIKE / IN / BETWEEN
             WhereCondition cond;
-            cond.column = parse_column_name();
+
+            // Check if column side is a function call
+            if (current_token().type == TokenType::KEYWORD && is_builtin_function(current_token().value)) {
+                FunctionCall fc = parse_function_call();
+                cond.has_function = true;
+                cond.where_function = std::make_shared<FunctionCall>(fc);
+                cond.column = fc.func_name + "(...)"; // placeholder for display
+            } else {
+                cond.column = parse_column_name();
+            }
 
             // Check for IS [NOT] NULL
             if (current_token().type == TokenType::KEYWORD && current_token().value == "IS") {
@@ -457,6 +486,28 @@ class Parser {
                         }
                         expect(TokenType::KEYWORD, "END");
                         item.display_name = "CASE";
+                        // Check for alias
+                        if (current_token().type == TokenType::KEYWORD && current_token().value == "AS") {
+                            advance();
+                            item.alias = expect(TokenType::IDENTIFIER).value;
+                            item.display_name = item.alias;
+                        }
+                        stmt.columns.push_back(item.display_name);
+                        stmt.select_exprs.push_back(item);
+                    }
+                    // Check for built-in function: UPPER, LOWER, LENGTH, etc.
+                    else if (t.type == TokenType::KEYWORD && is_builtin_function(t.value)) {
+                        SelectExprItem item;
+                        item.kind = SelectExprItem::Kind::FUNCTION;
+                        item.function = parse_function_call();
+                        // Build display name
+                        std::string display = item.function.func_name + "(";
+                        for (size_t fi = 0; fi < item.function.args.size(); fi++) {
+                            if (fi > 0) display += ", ";
+                            display += item.function.args[fi];
+                        }
+                        display += ")";
+                        item.display_name = display;
                         // Check for alias
                         if (current_token().type == TokenType::KEYWORD && current_token().value == "AS") {
                             advance();
@@ -835,6 +886,13 @@ class Parser {
                         expect(TokenType::PUNCTUATION, ")");
                     }
 
+                    // VARCHAR(n) — parse the max length
+                    if (col.type == "VARCHAR") {
+                        expect(TokenType::PUNCTUATION, "(");
+                        col.varchar_max_len = std::stoi(expect(TokenType::NUMBER_LIT).value);
+                        expect(TokenType::PUNCTUATION, ")");
+                    }
+
                     // Parse inline constraints
                     while (true) {
                         if (current_token().type == TokenType::KEYWORD && current_token().value == "PRIMARY") {
@@ -873,6 +931,9 @@ class Parser {
                             }
                             expect(TokenType::PUNCTUATION, ")");
                             col.check_expr = check_str;
+                        } else if (current_token().type == TokenType::KEYWORD && current_token().value == "AUTO_INCREMENT") {
+                            advance();
+                            col.auto_increment = true;
                         } else if (current_token().type == TokenType::KEYWORD && current_token().value == "REFERENCES") {
                             advance(); // consume REFERENCES
                             col.is_foreign_key = true;
@@ -956,6 +1017,10 @@ class Parser {
                     expect(TokenType::PUNCTUATION, "(");
                     stmt.new_column.vector_dims = std::stoi(expect(TokenType::NUMBER_LIT).value);
                     expect(TokenType::PUNCTUATION, ")");
+                } else if (stmt.new_column.type == "VARCHAR") {
+                    expect(TokenType::PUNCTUATION, "(");
+                    stmt.new_column.varchar_max_len = std::stoi(expect(TokenType::NUMBER_LIT).value);
+                    expect(TokenType::PUNCTUATION, ")");
                 }
                 // Parse optional inline constraints
                 while (true) {
@@ -988,6 +1053,43 @@ class Parser {
             }
 
             return stmt;
+        }
+
+        // Check if a keyword is a built-in function (not an aggregate)
+        static bool is_builtin_function(const std::string& name) {
+            static const std::unordered_set<std::string> funcs = {
+                "UPPER", "LOWER", "LENGTH", "SUBSTRING", "TRIM",
+                "CONCAT", "ABS", "ROUND", "CEIL", "FLOOR", "COALESCE"
+            };
+            return funcs.count(name) > 0;
+        }
+
+        // Parse a function call: FUNC(arg1, arg2, ...)
+        FunctionCall parse_function_call() {
+            FunctionCall fc;
+            fc.func_name = current_token().value;
+            advance(); // consume function name
+            expect(TokenType::PUNCTUATION, "(");
+            while (!(current_token().type == TokenType::PUNCTUATION && current_token().value == ")")) {
+                Token arg = current_token();
+                if (arg.type == TokenType::STRING_LIT || arg.type == TokenType::NUMBER_LIT) {
+                    fc.args.push_back(arg.value);
+                    fc.arg_is_literal.push_back(true);
+                    advance();
+                } else if (arg.type == TokenType::IDENTIFIER) {
+                    // Could be a dotted column name
+                    fc.args.push_back(parse_column_name());
+                    fc.arg_is_literal.push_back(false);
+                } else if (arg.type == TokenType::KEYWORD && arg.value == "NULL") {
+                    fc.args.push_back("__NULL__");
+                    fc.arg_is_literal.push_back(true);
+                    advance();
+                } else {
+                    advance(); // skip commas
+                }
+            }
+            expect(TokenType::PUNCTUATION, ")");
+            return fc;
         }
 
         // Helper: parse a possibly dotted column name (table.column or just column)
