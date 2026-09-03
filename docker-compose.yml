@@ -1,0 +1,12 @@
+services:
+  vecdb:
+    build: .
+    ports:
+      - "50051:50051"
+    volumes:
+      - vecdb-data:/data
+    environment:
+      - VECDB_OPENAI_API_KEY=${VECDB_OPENAI_API_KEY:-}
+
+volumes:
+  vecdb-data:

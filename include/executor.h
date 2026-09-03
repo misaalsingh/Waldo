@@ -1,0 +1,722 @@
+#ifndef EXECUTOR_H
+#define EXECUTOR_H
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <map>
+#include <iostream>
+#include <algorithm>
+#include <numeric>
+#include <cmath>
+#include <optional>
+#include <sstream>
+#include "lexer.h"
+#include "parser.h"
+#include "table.h"
+
+class Executor {
+    private:
+        // The database catalog — table_name → Table
+        std::unordered_map<std::string, Table> tables;
+
+    public:
+        // Main entry point — takes raw SQL, lexes, parses, executes
+        std::string execute(const std::string& sql) {
+            try {
+                Lexer lexer(sql);
+                std::vector<Token> tokens = lexer.tokenize();
+                Parser parser(tokens);
+
+                std::string stmt_type = parser.get_statement_type();
+
+                if (stmt_type == "CREATE") {
+                    return execute_create(parser.create());
+                } else if (stmt_type == "INSERT") {
+                    return execute_insert(parser.insert());
+                } else if (stmt_type == "SELECT") {
+                    return execute_select(parser.select());
+                } else if (stmt_type == "DELETE") {
+                    return execute_delete(parser.del());
+                } else if (stmt_type == "UPDATE") {
+                    return execute_update(parser.update());
+                } else if (stmt_type == "DROP") {
+                    return execute_drop(parser.drop());
+                } else if (stmt_type == "SHOW") {
+                    return execute_show(parser.show());
+                } else if (stmt_type == "DESCRIBE") {
+                    return execute_describe(parser.describe());
+                } else if (stmt_type == "ALTER") {
+                    return execute_alter(parser.alter());
+                } else {
+                    return "Error: unknown statement type '" + stmt_type + "'";
+                }
+            } catch (const std::exception& e) {
+                return std::string("Error: ") + e.what();
+            }
+        }
+
+    private:
+        // Helper: get string value from optional, returns "NULL" for nullopt
+        static std::string opt_to_string(const std::optional<std::string>& v) {
+            return v.has_value() ? v.value() : "NULL";
+        }
+
+        std::string execute_create(const CreateTableStatement& stmt) {
+            if (tables.count(stmt.table_name)) {
+                return "Error: table '" + stmt.table_name + "' already exists";
+            }
+
+            tables.emplace(stmt.table_name, Table(stmt.table_name, stmt.columns));
+
+            std::string result = "Created table '" + stmt.table_name + "' (";
+            for (size_t i = 0; i < stmt.columns.size(); i++) {
+                if (i > 0) result += ", ";
+                result += stmt.columns[i].name + " " + stmt.columns[i].type;
+                if (stmt.columns[i].type == "VECTOR") {
+                    result += "(" + std::to_string(stmt.columns[i].vector_dims) + ")";
+                }
+                if (stmt.columns[i].primary_key) result += " PRIMARY KEY";
+                if (stmt.columns[i].not_null && !stmt.columns[i].primary_key) result += " NOT NULL";
+                if (stmt.columns[i].unique) result += " UNIQUE";
+                if (stmt.columns[i].has_default) {
+                    result += " DEFAULT " + (stmt.columns[i].default_value == "__NULL__" ? "NULL" : stmt.columns[i].default_value);
+                }
+            }
+            result += ")";
+            return result;
+        }
+
+        std::string execute_insert(const InsertStatement& stmt) {
+            auto it = tables.find(stmt.table_name);
+            if (it == tables.end()) {
+                return "Error: table '" + stmt.table_name + "' does not exist";
+            }
+
+            Table& table = it->second;
+            const auto& schema = table.get_schema();
+            int total_inserted = 0;
+
+            for (const auto& raw_values : stmt.value_rows) {
+                std::vector<std::optional<std::string>> final_values;
+
+                if (!stmt.columns.empty()) {
+                    // Column-list INSERT: map specified columns, fill others with NULL/DEFAULT
+                    final_values.resize(schema.size());
+
+                    // Initialize all to nullopt (will trigger DEFAULT/NULL logic in insert_row)
+                    for (size_t i = 0; i < schema.size(); i++) {
+                        if (schema[i].has_default) {
+                            final_values[i] = "__DEFAULT__";
+                        } else {
+                            final_values[i] = "__NULL__";
+                        }
+                    }
+
+                    // Map provided values to their column positions
+                    for (size_t j = 0; j < stmt.columns.size() && j < raw_values.size(); j++) {
+                        // Find schema index for this column
+                        for (size_t k = 0; k < schema.size(); k++) {
+                            if (schema[k].name == stmt.columns[j]) {
+                                final_values[k] = raw_values[j];
+                                break;
+                            }
+                        }
+                    }
+                } else {
+                    // No column list — values map directly to schema
+                    for (const auto& v : raw_values) {
+                        final_values.push_back(v);
+                    }
+                }
+
+                // FK validation (executor has access to all tables)
+                for (size_t i = 0; i < schema.size() && i < final_values.size(); i++) {
+                    if (schema[i].is_foreign_key && final_values[i].has_value() &&
+                        final_values[i].value() != "__NULL__" && final_values[i].value() != "__DEFAULT__") {
+                        auto ref_it = tables.find(schema[i].ref_table);
+                        if (ref_it == tables.end()) {
+                            return "Error: referenced table '" + schema[i].ref_table + "' does not exist";
+                        }
+                        if (!ref_it->second.has_value_in_column(schema[i].ref_column, final_values[i].value())) {
+                            return "Error: foreign key violation — value '" + final_values[i].value() +
+                                   "' does not exist in " + schema[i].ref_table + "(" + schema[i].ref_column + ")";
+                        }
+                    }
+                }
+
+                table.insert_row(final_values);
+                total_inserted++;
+            }
+
+            return "Inserted " + std::to_string(total_inserted) + " row(s) into '" + stmt.table_name + "'";
+        }
+
+        // Helper: try to compare as numbers, fall back to string
+        static bool compare_values(const std::string& a, const std::string& b, bool descending) {
+            try {
+                double da = std::stod(a);
+                double db = std::stod(b);
+                return descending ? da > db : da < db;
+            } catch (...) {
+                return descending ? a > b : a < b;
+            }
+        }
+
+        // Helper: format rows as a table given ordered column names
+        static std::string format_table(
+            const std::vector<Row>& results,
+            const std::vector<std::string>& col_names
+        ) {
+            if (results.empty()) return "(0 rows)";
+
+            // Calculate column widths
+            std::vector<size_t> widths;
+            for (const auto& col : col_names) {
+                widths.push_back(col.size());
+            }
+            for (const auto& row : results) {
+                for (size_t i = 0; i < col_names.size(); i++) {
+                    auto it = row.find(col_names[i]);
+                    std::string val = "NULL";
+                    if (it != row.end() && it->second.has_value()) {
+                        val = it->second.value();
+                    }
+                    widths[i] = std::max(widths[i], val.size());
+                }
+            }
+
+            std::string output;
+
+            // Header
+            for (size_t i = 0; i < col_names.size(); i++) {
+                if (i > 0) output += " | ";
+                output += col_names[i];
+                output += std::string(widths[i] - col_names[i].size(), ' ');
+            }
+            output += "\n";
+
+            // Separator
+            for (size_t i = 0; i < col_names.size(); i++) {
+                if (i > 0) output += "-+-";
+                output += std::string(widths[i], '-');
+            }
+            output += "\n";
+
+            // Rows
+            for (const auto& row : results) {
+                for (size_t i = 0; i < col_names.size(); i++) {
+                    if (i > 0) output += " | ";
+                    auto it = row.find(col_names[i]);
+                    std::string val = "NULL";
+                    if (it != row.end() && it->second.has_value()) {
+                        val = it->second.value();
+                    }
+                    output += val;
+                    output += std::string(widths[i] - val.size(), ' ');
+                }
+                output += "\n";
+            }
+
+            output += "(" + std::to_string(results.size()) + " rows)";
+            return output;
+        }
+
+        // Evaluate an expression for a row (arithmetic, CASE, etc.)
+        static std::optional<std::string> evaluate_expr(const Row& row, const SelectExprItem& expr) {
+            if (expr.kind == SelectExprItem::Kind::ARITHMETIC) {
+                // Get left value
+                double left_val = 0;
+                auto lit = row.find(expr.arith_left);
+                if (lit != row.end() && lit->second.has_value()) {
+                    try { left_val = std::stod(lit->second.value()); }
+                    catch (...) { return std::nullopt; }
+                } else {
+                    // Maybe it's a literal number
+                    try { left_val = std::stod(expr.arith_left); }
+                    catch (...) { return std::nullopt; }
+                }
+
+                double right_val = 0;
+                auto rit = row.find(expr.arith_right);
+                if (rit != row.end() && rit->second.has_value()) {
+                    try { right_val = std::stod(rit->second.value()); }
+                    catch (...) { return std::nullopt; }
+                } else {
+                    try { right_val = std::stod(expr.arith_right); }
+                    catch (...) { return std::nullopt; }
+                }
+
+                double result = 0;
+                if (expr.arith_op == "+") result = left_val + right_val;
+                else if (expr.arith_op == "-") result = left_val - right_val;
+                else if (expr.arith_op == "*") result = left_val * right_val;
+                else if (expr.arith_op == "/") {
+                    if (right_val == 0) return std::nullopt;
+                    result = left_val / right_val;
+                }
+                else if (expr.arith_op == "%") {
+                    if (right_val == 0) return std::nullopt;
+                    result = std::fmod(left_val, right_val);
+                }
+
+                // Format: remove trailing zeros for clean output
+                std::string s = std::to_string(result);
+                // Remove trailing zeros after decimal
+                if (s.find('.') != std::string::npos) {
+                    s.erase(s.find_last_not_of('0') + 1, std::string::npos);
+                    if (s.back() == '.') s.pop_back();
+                }
+                return s;
+            }
+
+            if (expr.kind == SelectExprItem::Kind::CASE_EXPR) {
+                for (const auto& cw : expr.case_whens) {
+                    WhereCondition full_cond = cw.condition;
+                    // Build a temporary Row-compatible condition check
+                    Row temp_row = row;
+                    if (evaluate_condition(temp_row, full_cond)) {
+                        return cw.result;
+                    }
+                }
+                if (!expr.case_else.empty()) {
+                    return expr.case_else;
+                }
+                return std::nullopt;
+            }
+
+            return std::nullopt;
+        }
+
+        std::string execute_select(const SelectStatement& stmt) {
+            std::vector<Row> results;
+
+            if (stmt.has_join) {
+                // --- JOIN execution ---
+                auto left_it = tables.find(stmt.table_name);
+                if (left_it == tables.end())
+                    return "Error: table '" + stmt.table_name + "' does not exist";
+                auto right_it = tables.find(stmt.join.join_table);
+                if (right_it == tables.end())
+                    return "Error: table '" + stmt.join.join_table + "' does not exist";
+
+                // Fetch all rows from both tables (no filter, no limit)
+                std::vector<float> no_vec;
+                auto left_rows = left_it->second.select_rows({"*"}, std::nullopt, no_vec, false, -1);
+                auto right_rows = right_it->second.select_rows({"*"}, std::nullopt, no_vec, false, -1);
+
+                // Nested loop join
+                for (const auto& lrow : left_rows) {
+                    for (const auto& rrow : right_rows) {
+                        // Check join condition
+                        auto lit = lrow.find(stmt.join.left_column);
+                        auto rit = rrow.find(stmt.join.right_column);
+                        if (lit == lrow.end() || rit == rrow.end()) continue;
+                        if (!lit->second.has_value() || !rit->second.has_value()) continue;
+                        if (lit->second.value() != rit->second.value()) continue;
+
+                        // Merge rows with prefixed and unprefixed keys
+                        Row merged;
+                        for (const auto& [k, v] : lrow) {
+                            if (k == "_id") continue;
+                            merged[k] = v;
+                            merged[stmt.table_name + "." + k] = v;
+                        }
+                        for (const auto& [k, v] : rrow) {
+                            if (k == "_id") continue;
+                            merged[stmt.join.join_table + "." + k] = v;
+                            // Only set unprefixed if no conflict
+                            if (merged.find(k) == merged.end()) {
+                                merged[k] = v;
+                            }
+                        }
+                        results.push_back(merged);
+                    }
+                }
+
+                // Apply WHERE conditions on merged results
+                if (stmt.where_expr.has_value()) {
+                    std::vector<Row> filtered;
+                    for (const auto& row : results) {
+                        if (evaluate_where(row, stmt.where_expr.value())) {
+                            filtered.push_back(row);
+                        }
+                    }
+                    results = std::move(filtered);
+                }
+            } else {
+                // --- Single table execution ---
+                auto it = tables.find(stmt.table_name);
+                if (it == tables.end())
+                    return "Error: table '" + stmt.table_name + "' does not exist";
+
+                // When ORDER BY is present, fetch all rows (sort needs everything)
+                int fetch_limit = (!stmt.order_by_column.empty() || stmt.has_aggregates ||
+                                   !stmt.group_by_columns.empty() || stmt.distinct)
+                    ? -1 : stmt.limit;
+
+                // For aggregates/group by, always fetch all columns
+                bool need_all_cols = stmt.has_aggregates || !stmt.group_by_columns.empty();
+                // Also need all cols if we have expressions (arithmetic, CASE)
+                for (const auto& expr : stmt.select_exprs) {
+                    if (expr.kind == SelectExprItem::Kind::ARITHMETIC ||
+                        expr.kind == SelectExprItem::Kind::CASE_EXPR) {
+                        need_all_cols = true;
+                        break;
+                    }
+                }
+
+                std::vector<std::string> fetch_cols = need_all_cols
+                    ? std::vector<std::string>{"*"} : stmt.columns;
+
+                results = it->second.select_rows(
+                    fetch_cols,
+                    stmt.where_expr,
+                    stmt.similar_vector,
+                    stmt.has_similar,
+                    fetch_limit
+                );
+            }
+
+            // --- GROUP BY + Aggregates ---
+            if (stmt.has_aggregates || !stmt.group_by_columns.empty()) {
+                // Group rows
+                std::map<std::string, std::vector<Row>> groups;
+                for (const auto& row : results) {
+                    std::string key;
+                    for (const auto& gc : stmt.group_by_columns) {
+                        auto it = row.find(gc);
+                        key += (it != row.end() && it->second.has_value() ? it->second.value() : "NULL") + "|";
+                    }
+                    if (key.empty()) key = "__all__";
+                    groups[key].push_back(row);
+                }
+
+                // Compute aggregates per group
+                std::vector<Row> agg_results;
+                for (const auto& [key, group_rows] : groups) {
+                    Row result_row;
+
+                    // Add group by column values from first row
+                    for (const auto& gc : stmt.group_by_columns) {
+                        auto it = group_rows[0].find(gc);
+                        result_row[gc] = (it != group_rows[0].end()) ? it->second : std::optional<std::string>(std::nullopt);
+                    }
+
+                    // Compute each select expression
+                    for (size_t i = 0; i < stmt.select_exprs.size(); i++) {
+                        const auto& expr = stmt.select_exprs[i];
+                        const std::string& display = stmt.columns[i];
+
+                        if (expr.kind == SelectExprItem::Kind::COLUMN) {
+                            // Plain column — take from first row
+                            auto it = group_rows[0].find(expr.column);
+                            result_row[display] = (it != group_rows[0].end()) ? it->second : std::optional<std::string>(std::nullopt);
+                        } else if (expr.kind == SelectExprItem::Kind::AGGREGATE) {
+                            if (expr.aggregate.func == "COUNT") {
+                                if (expr.aggregate.column == "*") {
+                                    result_row[display] = std::to_string(group_rows.size());
+                                } else if (expr.aggregate.distinct) {
+                                    // COUNT(DISTINCT col)
+                                    std::unordered_set<std::string> seen;
+                                    for (const auto& r : group_rows) {
+                                        auto it = r.find(expr.aggregate.column);
+                                        if (it != r.end() && it->second.has_value()) {
+                                            seen.insert(it->second.value());
+                                        }
+                                    }
+                                    result_row[display] = std::to_string(seen.size());
+                                } else {
+                                    // COUNT(col) — count non-NULL
+                                    int count = 0;
+                                    for (const auto& r : group_rows) {
+                                        auto it = r.find(expr.aggregate.column);
+                                        if (it != r.end() && it->second.has_value()) count++;
+                                    }
+                                    result_row[display] = std::to_string(count);
+                                }
+                            } else {
+                                // SUM, AVG, MIN, MAX — need numeric values
+                                double sum = 0, mn = 1e308, mx = -1e308;
+                                int count = 0;
+                                for (const auto& r : group_rows) {
+                                    auto it = r.find(expr.aggregate.column);
+                                    if (it != r.end() && it->second.has_value()) {
+                                        try {
+                                            double v = std::stod(it->second.value());
+                                            sum += v;
+                                            mn = std::min(mn, v);
+                                            mx = std::max(mx, v);
+                                            count++;
+                                        } catch (...) {}
+                                    }
+                                }
+                                if (expr.aggregate.func == "SUM") {
+                                    // Format cleanly
+                                    std::string s = std::to_string(sum);
+                                    if (s.find('.') != std::string::npos) {
+                                        s.erase(s.find_last_not_of('0') + 1);
+                                        if (s.back() == '.') s.pop_back();
+                                    }
+                                    result_row[display] = s;
+                                } else if (expr.aggregate.func == "AVG") {
+                                    if (count > 0) {
+                                        std::string s = std::to_string(sum / count);
+                                        if (s.find('.') != std::string::npos) {
+                                            s.erase(s.find_last_not_of('0') + 1);
+                                            if (s.back() == '.') s.pop_back();
+                                        }
+                                        result_row[display] = s;
+                                    } else {
+                                        result_row[display] = std::nullopt;
+                                    }
+                                } else if (expr.aggregate.func == "MIN") {
+                                    if (count > 0) {
+                                        std::string s = std::to_string(mn);
+                                        if (s.find('.') != std::string::npos) {
+                                            s.erase(s.find_last_not_of('0') + 1);
+                                            if (s.back() == '.') s.pop_back();
+                                        }
+                                        result_row[display] = s;
+                                    } else {
+                                        result_row[display] = std::nullopt;
+                                    }
+                                } else if (expr.aggregate.func == "MAX") {
+                                    if (count > 0) {
+                                        std::string s = std::to_string(mx);
+                                        if (s.find('.') != std::string::npos) {
+                                            s.erase(s.find_last_not_of('0') + 1);
+                                            if (s.back() == '.') s.pop_back();
+                                        }
+                                        result_row[display] = s;
+                                    } else {
+                                        result_row[display] = std::nullopt;
+                                    }
+                                }
+                            }
+                        } else if (expr.kind == SelectExprItem::Kind::ARITHMETIC ||
+                                   expr.kind == SelectExprItem::Kind::CASE_EXPR) {
+                            // Evaluate against first row of group
+                            result_row[display] = evaluate_expr(group_rows[0], expr);
+                        }
+                    }
+                    agg_results.push_back(result_row);
+                }
+                results = std::move(agg_results);
+
+                // --- HAVING ---
+                if (stmt.having_expr.has_value()) {
+                    std::vector<Row> filtered;
+                    for (const auto& row : results) {
+                        if (evaluate_where(row, stmt.having_expr.value())) {
+                            filtered.push_back(row);
+                        }
+                    }
+                    results = std::move(filtered);
+                }
+            }
+
+            // --- Evaluate expressions (arithmetic, CASE) for non-aggregate queries ---
+            if (!stmt.has_aggregates && stmt.group_by_columns.empty()) {
+                bool has_exprs = false;
+                for (const auto& expr : stmt.select_exprs) {
+                    if (expr.kind == SelectExprItem::Kind::ARITHMETIC ||
+                        expr.kind == SelectExprItem::Kind::CASE_EXPR) {
+                        has_exprs = true;
+                        break;
+                    }
+                }
+                if (has_exprs) {
+                    for (auto& row : results) {
+                        for (size_t i = 0; i < stmt.select_exprs.size(); i++) {
+                            const auto& expr = stmt.select_exprs[i];
+                            if (expr.kind == SelectExprItem::Kind::ARITHMETIC ||
+                                expr.kind == SelectExprItem::Kind::CASE_EXPR) {
+                                row[stmt.columns[i]] = evaluate_expr(row, expr);
+                            }
+                        }
+                    }
+                }
+            }
+
+            // --- ORDER BY ---
+            if (!stmt.order_by_column.empty() && results.size() > 1) {
+                std::sort(results.begin(), results.end(),
+                    [&](const Row& a, const Row& b) {
+                        auto ait = a.find(stmt.order_by_column);
+                        auto bit = b.find(stmt.order_by_column);
+                        std::string av = (ait != a.end() && ait->second.has_value()) ? ait->second.value() : "";
+                        std::string bv = (bit != b.end() && bit->second.has_value()) ? bit->second.value() : "";
+                        return compare_values(av, bv, stmt.order_by_desc);
+                    }
+                );
+            }
+
+            // --- DISTINCT ---
+            if (stmt.distinct) {
+                std::vector<Row> unique_rows;
+                std::unordered_set<std::string> seen;
+                for (const auto& row : results) {
+                    // Build a key from all column values
+                    std::string key;
+                    for (const auto& col : stmt.columns) {
+                        auto it = row.find(col);
+                        if (it != row.end() && it->second.has_value()) {
+                            key += it->second.value();
+                        } else {
+                            key += "NULL";
+                        }
+                        key += "|";
+                    }
+                    if (seen.insert(key).second) {
+                        unique_rows.push_back(row);
+                    }
+                }
+                results = std::move(unique_rows);
+            }
+
+            // --- LIMIT (post-sort/aggregate/distinct) ---
+            if (stmt.limit > 0 && (int)results.size() > stmt.limit) {
+                results.resize(stmt.limit);
+            }
+
+            // --- Column filtering for non-* selects (when not aggregated) ---
+            if (!stmt.has_aggregates && stmt.group_by_columns.empty() &&
+                !(stmt.columns.size() == 1 && stmt.columns[0] == "*")) {
+                std::vector<Row> filtered;
+                for (const auto& row : results) {
+                    Row fr;
+                    for (size_t i = 0; i < stmt.select_exprs.size(); i++) {
+                        const auto& expr = stmt.select_exprs[i];
+                        const std::string& display = stmt.columns[i];
+
+                        if (expr.kind == SelectExprItem::Kind::COLUMN) {
+                            // Look up by original column name, store by display name
+                            auto it = row.find(expr.column);
+                            if (it != row.end()) {
+                                fr[display] = it->second;
+                            } else {
+                                // Try display name (might already be mapped)
+                                auto it2 = row.find(display);
+                                if (it2 != row.end()) fr[display] = it2->second;
+                            }
+                        } else {
+                            // Arithmetic/CASE — already computed and stored under display name
+                            auto it = row.find(display);
+                            if (it != row.end()) fr[display] = it->second;
+                        }
+                    }
+                    filtered.push_back(fr);
+                }
+                results = std::move(filtered);
+            }
+
+            // --- Format output ---
+            std::vector<std::string> col_names;
+            if (stmt.has_aggregates || !stmt.group_by_columns.empty()) {
+                col_names = stmt.columns;
+            } else if (stmt.columns.size() == 1 && stmt.columns[0] == "*") {
+                if (!results.empty()) {
+                    // Use schema order if we can find the table
+                    auto tbl_it = tables.find(stmt.table_name);
+                    if (tbl_it != tables.end()) {
+                        for (const auto& col_def : tbl_it->second.get_schema()) {
+                            if (col_def.type != "VECTOR") {
+                                col_names.push_back(col_def.name);
+                            }
+                        }
+                    }
+                    // Add any extra keys from the result that aren't in schema (like _distance)
+                    for (const auto& [key, val] : results[0]) {
+                        if (std::find(col_names.begin(), col_names.end(), key) == col_names.end() && key != "_id") {
+                            col_names.push_back(key);
+                        }
+                    }
+                }
+            } else {
+                col_names = stmt.columns;
+            }
+
+            return format_table(results, col_names);
+        }
+
+        std::string execute_delete(const DeleteStatement& stmt) {
+            auto it = tables.find(stmt.table_name);
+            if (it == tables.end()) {
+                return "Error: table '" + stmt.table_name + "' does not exist";
+            }
+
+            int deleted = it->second.delete_rows(stmt.where_expr);
+            return "Deleted " + std::to_string(deleted) + " row(s) from '" + stmt.table_name + "'";
+        }
+
+        std::string execute_update(const UpdateStatement& stmt) {
+            auto it = tables.find(stmt.table_name);
+            if (it == tables.end()) {
+                return "Error: table '" + stmt.table_name + "' does not exist";
+            }
+
+            int updated = it->second.update_rows(stmt.set_clauses, stmt.where_expr);
+            return "Updated " + std::to_string(updated) + " row(s) in '" + stmt.table_name + "'";
+        }
+
+        std::string execute_drop(const DropTableStatement& stmt) {
+            auto it = tables.find(stmt.table_name);
+            if (it == tables.end()) {
+                return "Error: table '" + stmt.table_name + "' does not exist";
+            }
+            tables.erase(it);
+            return "Dropped table '" + stmt.table_name + "'";
+        }
+
+        std::string execute_show(const ShowTablesStatement&) {
+            if (tables.empty()) return "(0 tables)";
+            std::string output = "Tables:\n";
+            for (const auto& [name, table] : tables) {
+                output += "  " + name + "\n";
+            }
+            return output;
+        }
+
+        std::string execute_describe(const DescribeStatement& stmt) {
+            auto it = tables.find(stmt.table_name);
+            if (it == tables.end()) {
+                return "Error: table '" + stmt.table_name + "' does not exist";
+            }
+            const auto& schema = it->second.get_schema();
+            std::string output = "Table '" + stmt.table_name + "':\n";
+            for (const auto& col : schema) {
+                output += "  " + col.name + " " + col.type;
+                if (col.type == "VECTOR") {
+                    output += "(" + std::to_string(col.vector_dims) + ")";
+                }
+                if (col.primary_key) output += " PRIMARY KEY";
+                if (col.not_null && !col.primary_key) output += " NOT NULL";
+                if (col.unique) output += " UNIQUE";
+                if (col.has_default) {
+                    output += " DEFAULT " + (col.default_value == "__NULL__" ? "NULL" : col.default_value);
+                }
+                if (col.is_foreign_key) {
+                    output += " REFERENCES " + col.ref_table + "(" + col.ref_column + ")";
+                }
+                output += "\n";
+            }
+            return output;
+        }
+
+        std::string execute_alter(const AlterTableStatement& stmt) {
+            auto it = tables.find(stmt.table_name);
+            if (it == tables.end()) {
+                return "Error: table '" + stmt.table_name + "' does not exist";
+            }
+
+            if (stmt.action == AlterTableStatement::Action::ADD_COLUMN) {
+                it->second.alter_add_column(stmt.new_column);
+                return "Added column '" + stmt.new_column.name + "' to '" + stmt.table_name + "'";
+            } else {
+                it->second.alter_drop_column(stmt.drop_column);
+                return "Dropped column '" + stmt.drop_column + "' from '" + stmt.table_name + "'";
+            }
+        }
+};
+
+#endif

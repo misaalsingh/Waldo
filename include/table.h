@@ -1,0 +1,552 @@
+#ifndef TABLE_H
+#define TABLE_H
+#include <string>
+#include <vector>
+#include <memory>
+#include <optional>
+#include <unordered_map>
+#include <unordered_set>
+#include <sstream>
+#include <regex>
+#include <algorithm>
+#include "hybridDB.h"
+#include "bitmapFilter.h"
+#include "euclidDistance.h"
+#include "parser.h"
+
+// Row type: column_name → optional value (nullopt = NULL)
+using Row = std::unordered_map<std::string, std::optional<std::string>>;
+
+// --- Unified WHERE evaluation ---
+// Evaluates a single WhereCondition against a row.
+// Returns true if the condition is satisfied.
+inline bool evaluate_condition(const Row& row, const WhereCondition& cond) {
+    // IS NULL / IS NOT NULL
+    if (cond.op == "IS") {
+        auto it = row.find(cond.column);
+        // Column not found or value is nullopt → IS NULL is true
+        if (it == row.end() || !it->second.has_value()) return true;
+        return false;
+    }
+    if (cond.op == "IS NOT") {
+        auto it = row.find(cond.column);
+        if (it == row.end() || !it->second.has_value()) return false;
+        return true;
+    }
+
+    // For all other ops, get the value — if NULL, condition fails (SQL NULL semantics)
+    auto it = row.find(cond.column);
+    if (it == row.end() || !it->second.has_value()) return false;
+    const std::string& val = it->second.value();
+
+    // LIKE pattern matching
+    if (cond.op == "LIKE") {
+        // Translate SQL LIKE pattern to regex: % → .*, _ → ., escape others
+        std::string pattern;
+        for (char c : cond.value) {
+            if (c == '%') pattern += ".*";
+            else if (c == '_') pattern += ".";
+            else if (c == '.' || c == '\\' || c == '^' || c == '$' ||
+                     c == '+' || c == '?' || c == '(' || c == ')' ||
+                     c == '[' || c == ']' || c == '{' || c == '}' || c == '|') {
+                pattern += '\\';
+                pattern += c;
+            } else {
+                pattern += c;
+            }
+        }
+        try {
+            std::regex re(pattern, std::regex::icase);
+            return std::regex_match(val, re);
+        } catch (...) {
+            return false;
+        }
+    }
+
+    // IN (v1, v2, ...)
+    if (cond.op == "IN") {
+        for (const auto& v : cond.in_values) {
+            if (val == v) return true;
+        }
+        return false;
+    }
+
+    // BETWEEN v1 AND v2
+    if (cond.op == "BETWEEN") {
+        try {
+            double dval = std::stod(val);
+            double dlo = std::stod(cond.value);
+            double dhi = std::stod(cond.value2);
+            return dval >= dlo && dval <= dhi;
+        } catch (...) {
+            // String comparison fallback
+            return val >= cond.value && val <= cond.value2;
+        }
+    }
+
+    // Standard comparison operators: =, !=, <, >, <=, >=
+    if (cond.op == "=") return val == cond.value;
+    if (cond.op == "!=") return val != cond.value;
+
+    // Numeric comparison with string fallback
+    try {
+        double dval = std::stod(val);
+        double dcond = std::stod(cond.value);
+        if (cond.op == ">") return dval > dcond;
+        if (cond.op == "<") return dval < dcond;
+        if (cond.op == ">=") return dval >= dcond;
+        if (cond.op == "<=") return dval <= dcond;
+    } catch (...) {
+        if (cond.op == ">") return val > cond.value;
+        if (cond.op == "<") return val < cond.value;
+        if (cond.op == ">=") return val >= cond.value;
+        if (cond.op == "<=") return val <= cond.value;
+    }
+
+    return false;
+}
+
+// Evaluate a WhereExpr tree against a row
+inline bool evaluate_where(const Row& row, const WhereExpr& expr) {
+    switch (expr.type) {
+        case WhereExpr::Type::CONDITION:
+            // Skip SIMILAR conditions — they're handled separately
+            if (expr.condition.op == "SIMILAR") return true;
+            return evaluate_condition(row, expr.condition);
+        case WhereExpr::Type::AND:
+            for (const auto& child : expr.children) {
+                if (!evaluate_where(row, child)) return false;
+            }
+            return true;
+        case WhereExpr::Type::OR:
+            for (const auto& child : expr.children) {
+                if (evaluate_where(row, child)) return true;
+            }
+            return false;
+        case WhereExpr::Type::NOT:
+            return !evaluate_where(row, expr.children[0]);
+    }
+    return false;
+}
+
+class Table {
+    private:
+        std::string name;
+        std::vector<ColumnDef> schema;
+
+        // Vector index — only created if table has a VECTOR column
+        std::unique_ptr<HybridDB<EuclidDistance>> index;
+        int vector_dims = 0;
+        std::string vector_column;  // name of the VECTOR column
+        bool index_trained = false;
+
+        // Metadata filtering
+        BitmapFilter filter;
+
+        // Buffered vectors — accumulated during INSERT, flushed on first SIMILAR query
+        std::vector<std::pair<size_t, std::vector<float>>> vector_buffer;
+
+        // Row storage — each row is a map of column_name → optional<string> value
+        // The vector column is NOT stored here (it's in HybridDB)
+        std::vector<Row> rows;
+        std::vector<bool> row_alive;  // soft delete flag
+        size_t next_id = 0;
+
+        // Constraint tracking
+        std::unordered_set<std::string> pk_values;  // primary key uniqueness
+        std::unordered_map<std::string, std::unordered_set<std::string>> unique_values; // col → values
+
+        // Find the primary key column index (-1 if none)
+        int pk_column_index() const {
+            for (size_t i = 0; i < schema.size(); i++) {
+                if (schema[i].primary_key) return (int)i;
+            }
+            return -1;
+        }
+
+    public:
+        Table() = default;
+
+        Table(const std::string& name, const std::vector<ColumnDef>& schema)
+            : name(name), schema(schema) {
+            // Find the VECTOR column if one exists
+            for (const auto& col : schema) {
+                if (col.type == "VECTOR") {
+                    vector_column = col.name;
+                    vector_dims = col.vector_dims;
+                    // k=50 clusters, nprobe=3 — reasonable defaults
+                    index = std::make_unique<HybridDB<EuclidDistance>>(50, vector_dims, 3);
+                    break;
+                }
+            }
+        }
+
+        const std::string& get_name() const { return name; }
+        const std::vector<ColumnDef>& get_schema() const { return schema; }
+        bool has_vector_column() const { return index != nullptr; }
+
+        // Table is move-only (unique_ptr can't be copied)
+        Table(Table&&) = default;
+        Table& operator=(Table&&) = default;
+        Table(const Table&) = delete;
+        Table& operator=(const Table&) = delete;
+
+        // Parse a vector literal string "[0.1,0.2,0.3]" into a vector of floats
+        static std::vector<float> parse_vector_literal(const std::string& str) {
+            std::vector<float> result;
+            // Strip [ and ]
+            std::string inner = str.substr(1, str.size() - 2);
+            std::stringstream ss(inner);
+            std::string token;
+            while (std::getline(ss, token, ',')) {
+                result.push_back(std::stof(token));
+            }
+            return result;
+        }
+
+        // INSERT — add a row to the table
+        // values: parallel to schema columns. "__NULL__" means NULL, "__DEFAULT__" means use default.
+        void insert_row(const std::vector<std::optional<std::string>>& values) {
+            if (values.size() != schema.size()) {
+                throw std::runtime_error("Value count doesn't match column count");
+            }
+
+            Row row;
+            size_t id = next_id++;
+            filter.resize(next_id);  // resize BEFORE setting bits
+
+            for (size_t i = 0; i < schema.size(); i++) {
+                const auto& col_def = schema[i];
+
+                if (col_def.type == "VECTOR") {
+                    if (values[i].has_value()) {
+                        std::vector<float> vec = parse_vector_literal(values[i].value());
+                        vector_buffer.push_back({id, vec});
+                    }
+                    continue;
+                }
+
+                std::optional<std::string> val = values[i];
+
+                // Type validation
+                if (val.has_value() && val.value() != "__NULL__" && val.value() != "__DEFAULT__") {
+                    if (col_def.type == "INT") {
+                        try { std::stoi(val.value()); }
+                        catch (...) { throw std::runtime_error("Error: invalid INT value '" + val.value() + "' for column '" + col_def.name + "'"); }
+                    } else if (col_def.type == "FLOAT") {
+                        try { std::stof(val.value()); }
+                        catch (...) { throw std::runtime_error("Error: invalid FLOAT value '" + val.value() + "' for column '" + col_def.name + "'"); }
+                    } else if (col_def.type == "BOOLEAN") {
+                        std::string upper = val.value();
+                        for (char& c : upper) c = std::toupper(c);
+                        if (upper != "TRUE" && upper != "FALSE" && upper != "1" && upper != "0") {
+                            throw std::runtime_error("Error: invalid BOOLEAN value '" + val.value() + "' for column '" + col_def.name + "'");
+                        }
+                    }
+                }
+
+                // Handle NULL
+                if (!val.has_value() || val.value() == "__NULL__") {
+                    // NOT NULL constraint check
+                    if (col_def.not_null && !col_def.has_default) {
+                        throw std::runtime_error("Error: column '" + col_def.name + "' cannot be NULL");
+                    }
+                    if (col_def.has_default) {
+                        if (col_def.default_value == "__NULL__") {
+                            row[col_def.name] = std::nullopt;
+                        } else {
+                            row[col_def.name] = col_def.default_value;
+                            filter.set(col_def.name, col_def.default_value, id);
+                        }
+                    } else {
+                        row[col_def.name] = std::nullopt;
+                    }
+                    continue;
+                }
+
+                // Handle DEFAULT keyword
+                if (val.value() == "__DEFAULT__") {
+                    if (col_def.has_default) {
+                        if (col_def.default_value == "__NULL__") {
+                            row[col_def.name] = std::nullopt;
+                        } else {
+                            row[col_def.name] = col_def.default_value;
+                            filter.set(col_def.name, col_def.default_value, id);
+                        }
+                    } else {
+                        row[col_def.name] = std::nullopt;
+                    }
+                    continue;
+                }
+
+                // Primary key uniqueness check
+                if (col_def.primary_key) {
+                    if (pk_values.count(val.value())) {
+                        next_id--; // rollback ID
+                        throw std::runtime_error("Error: duplicate primary key value '" + val.value() + "'");
+                    }
+                    pk_values.insert(val.value());
+                }
+
+                // Unique constraint check
+                if (col_def.unique) {
+                    if (unique_values[col_def.name].count(val.value())) {
+                        next_id--;
+                        throw std::runtime_error("Error: duplicate value '" + val.value() + "' violates UNIQUE constraint on column '" + col_def.name + "'");
+                    }
+                    unique_values[col_def.name].insert(val.value());
+                }
+
+                // NOT NULL constraint check
+                if (col_def.not_null && !val.has_value()) {
+                    next_id--;
+                    throw std::runtime_error("Error: column '" + col_def.name + "' cannot be NULL");
+                }
+
+                row[col_def.name] = val.value();
+                filter.set(col_def.name, val.value(), id);
+            }
+
+            rows.push_back(row);
+            row_alive.push_back(true);
+        }
+
+        // Convenience overload that takes plain strings (backward compatibility)
+        void insert_row(const std::vector<std::string>& values) {
+            std::vector<std::optional<std::string>> opt_values;
+            for (const auto& v : values) {
+                opt_values.push_back(v);
+            }
+            insert_row(opt_values);
+        }
+
+        // Build the vector index from buffered vectors
+        // Called lazily on the first SIMILAR query
+        void build_index() {
+            if (!index || index_trained || vector_buffer.empty()) return;
+
+            // Flatten buffered vectors into contiguous array for training
+            int n = vector_buffer.size();
+            std::vector<float> flat(n * vector_dims);
+            for (int i = 0; i < n; i++) {
+                std::copy(vector_buffer[i].second.begin(),
+                          vector_buffer[i].second.end(),
+                          flat.begin() + i * vector_dims);
+            }
+
+            // Adjust cluster count if we have fewer vectors than clusters
+            int num_clusters = std::min(50, n);
+            index = std::make_unique<HybridDB<EuclidDistance>>(num_clusters, vector_dims, 3);
+
+            // Train centroids
+            index->train(flat.data(), n);
+
+            // Insert all buffered vectors
+            for (const auto& [id, vec] : vector_buffer) {
+                index->insert(id, vec);
+            }
+
+            vector_buffer.clear();
+            index_trained = true;
+        }
+
+        // Convert internal Row (optional<string>) to external string map for results
+        static std::unordered_map<std::string, std::string> row_to_string_map(const Row& row) {
+            std::unordered_map<std::string, std::string> result;
+            for (const auto& [k, v] : row) {
+                if (v.has_value()) {
+                    result[k] = v.value();
+                }
+                // NULL values are omitted — the caller checks for missing keys
+            }
+            return result;
+        }
+
+        // SELECT — query the table
+        // Returns matching rows as maps of column_name → value
+        std::vector<Row> select_rows(
+            const std::vector<std::string>& columns,
+            const std::optional<WhereExpr>& where_expr,
+            const std::vector<float>& similar_vec,
+            bool has_similar,
+            int limit
+        ) {
+            std::vector<Row> results;
+
+            if (has_similar && index) {
+                // Build index lazily if not yet trained
+                build_index();
+
+                // For vector search, we don't use bitmap filtering with the new WhereExpr
+                // (bitmap filter only works with simple equality conditions)
+                int search_limit = (limit > 0) ? limit : 10;
+                std::vector<match> matches = index->query(similar_vec, search_limit);
+
+                // Convert matches to row maps
+                for (const auto& m : matches) {
+                    size_t id = m.id;
+                    if (id < rows.size() && row_alive[id]) {
+                        Row row = rows[id];
+                        row["_id"] = std::to_string(id);
+                        row["_distance"] = std::to_string(m.distance);
+
+                        // Apply WHERE filter if present
+                        if (where_expr.has_value() && !evaluate_where(row, where_expr.value())) {
+                            continue;
+                        }
+
+                        // Filter columns if not SELECT *
+                        if (columns.size() == 1 && columns[0] == "*") {
+                            results.push_back(row);
+                        } else {
+                            Row filtered_row;
+                            for (const auto& col : columns) {
+                                auto it = row.find(col);
+                                if (it != row.end()) filtered_row[col] = it->second;
+                            }
+                            filtered_row["_distance"] = std::to_string(m.distance);
+                            results.push_back(filtered_row);
+                        }
+                    }
+                }
+            } else {
+                // Metadata-only query — scan rows
+                for (size_t i = 0; i < rows.size(); i++) {
+                    if (!row_alive[i]) continue;
+
+                    // Add _id for internal use
+                    Row row = rows[i];
+                    row["_id"] = std::to_string(i);
+
+                    // Check WHERE conditions
+                    if (where_expr.has_value() && !evaluate_where(row, where_expr.value())) {
+                        continue;
+                    }
+
+                    if (columns.size() == 1 && columns[0] == "*") {
+                        results.push_back(row);
+                    } else {
+                        Row filtered_row;
+                        for (const auto& col : columns) {
+                            auto it = row.find(col);
+                            if (it != row.end()) filtered_row[col] = it->second;
+                        }
+                        results.push_back(filtered_row);
+                    }
+
+                    if (limit > 0 && (int)results.size() >= limit) break;
+                }
+            }
+
+            return results;
+        }
+
+        // DELETE — soft delete rows matching conditions
+        int delete_rows(const std::optional<WhereExpr>& where_expr) {
+            int deleted = 0;
+            for (size_t i = 0; i < rows.size(); i++) {
+                if (!row_alive[i]) continue;
+
+                // If no WHERE, delete all rows
+                if (!where_expr.has_value() || evaluate_where(rows[i], where_expr.value())) {
+                    // Remove from PK tracking
+                    for (const auto& col_def : schema) {
+                        if (col_def.primary_key) {
+                            auto it = rows[i].find(col_def.name);
+                            if (it != rows[i].end() && it->second.has_value()) {
+                                pk_values.erase(it->second.value());
+                            }
+                        }
+                        if (col_def.unique) {
+                            auto it = rows[i].find(col_def.name);
+                            if (it != rows[i].end() && it->second.has_value()) {
+                                unique_values[col_def.name].erase(it->second.value());
+                            }
+                        }
+                    }
+                    row_alive[i] = false;
+                    deleted++;
+                }
+            }
+            return deleted;
+        }
+
+        // UPDATE — modify rows matching conditions
+        int update_rows(const std::vector<SetClause>& set_clauses,
+                        const std::optional<WhereExpr>& where_expr) {
+            int updated = 0;
+            for (size_t i = 0; i < rows.size(); i++) {
+                if (!row_alive[i]) continue;
+
+                if (!where_expr.has_value() || evaluate_where(rows[i], where_expr.value())) {
+                    for (const auto& sc : set_clauses) {
+                        if (sc.value == "__NULL__") {
+                            rows[i][sc.column] = std::nullopt;
+                        } else {
+                            rows[i][sc.column] = sc.value;
+                            filter.set(sc.column, sc.value, i);
+                        }
+                    }
+                    updated++;
+                }
+            }
+            return updated;
+        }
+
+        // ALTER TABLE — add a column
+        void alter_add_column(const ColumnDef& col) {
+            schema.push_back(col);
+            // Add nullopt for existing rows
+            for (size_t i = 0; i < rows.size(); i++) {
+                if (row_alive[i]) {
+                    if (col.has_default && col.default_value != "__NULL__") {
+                        rows[i][col.name] = col.default_value;
+                    } else {
+                        rows[i][col.name] = std::nullopt;
+                    }
+                }
+            }
+        }
+
+        // ALTER TABLE — drop a column
+        void alter_drop_column(const std::string& col_name) {
+            // Remove from schema
+            schema.erase(
+                std::remove_if(schema.begin(), schema.end(),
+                    [&](const ColumnDef& c) { return c.name == col_name; }),
+                schema.end()
+            );
+            // Remove from all rows
+            for (auto& row : rows) {
+                row.erase(col_name);
+            }
+            // Remove from unique tracking
+            unique_values.erase(col_name);
+        }
+
+        // Check if a value exists in a column (for FK validation)
+        bool has_value_in_column(const std::string& col_name, const std::string& value) const {
+            for (size_t i = 0; i < rows.size(); i++) {
+                if (!row_alive[i]) continue;
+                auto it = rows[i].find(col_name);
+                if (it != rows[i].end() && it->second.has_value() && it->second.value() == value) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        // Check if any row references a value in a column (for FK restrict on delete)
+        bool has_reference_to(const std::string& col_name, const std::string& value) const {
+            for (size_t i = 0; i < rows.size(); i++) {
+                if (!row_alive[i]) continue;
+                auto it = rows[i].find(col_name);
+                if (it != rows[i].end() && it->second.has_value() && it->second.value() == value) {
+                    return true;
+                }
+            }
+            return false;
+        }
+};
+
+#endif

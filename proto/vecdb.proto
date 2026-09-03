@@ -1,0 +1,18 @@
+syntax = "proto3";
+
+package vecdb;
+
+option go_package = "github.com/vecdb/vecdb/proto";
+
+service VecDB {
+    rpc Execute(QueryRequest) returns (QueryResponse);
+}
+
+message QueryRequest {
+    string sql = 1;
+}
+
+message QueryResponse {
+    string result = 1;
+    bool is_error = 2;
+}

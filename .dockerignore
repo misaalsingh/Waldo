@@ -1,0 +1,8 @@
+build/
+.git/
+*.o
+*.dylib
+*.so
+waldo
+vecdb-server
+.claude/

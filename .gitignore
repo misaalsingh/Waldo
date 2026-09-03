@@ -1,0 +1,26 @@
+# Binaries
+waldo
+cli
+*.o
+*.so
+*.dylib
+
+# Build artifacts
+build/
+
+# macOS
+.DS_Store
+
+# IDE
+.vscode/
+.idea/
+
+# Environment
+.env
+*.env
+
+# Go
+vendor/
+
+# Waldo data
+*.log
