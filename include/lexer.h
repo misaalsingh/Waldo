@@ -65,7 +65,9 @@ class Lexer {
                 "CONCAT", "ABS", "ROUND", "CEIL", "FLOOR", "COALESCE",
                 "LEFT", "RIGHT", "FULL", "OUTER",
                 "TRUNCATE", "EXISTS",
-                "UNION", "INTERSECT", "EXCEPT", "ALL"
+                "UNION", "INTERSECT", "EXCEPT", "ALL",
+                // Phase 17 additions
+                "VIEW"
             };
             return kw;
         }

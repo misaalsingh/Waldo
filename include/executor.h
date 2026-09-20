@@ -19,6 +19,9 @@ class Executor {
         // The database catalog — table_name → Table
         std::unordered_map<std::string, Table> tables;
 
+        // View catalog — view_name → stored SelectStatement
+        std::unordered_map<std::string, SelectStatement> views;
+
     public:
         // Main entry point — takes raw SQL, lexes, parses, executes
         std::string execute(const std::string& sql) {
@@ -30,6 +33,9 @@ class Executor {
                 std::string stmt_type = parser.get_statement_type();
 
                 if (stmt_type == "CREATE") {
+                    if (parser.peek_next_keyword() == "VIEW") {
+                        return execute_create_view(parser.create_view());
+                    }
                     return execute_create(parser.create());
                 } else if (stmt_type == "INSERT") {
                     return execute_insert(parser.insert());
@@ -44,6 +50,9 @@ class Executor {
                 } else if (stmt_type == "UPDATE") {
                     return execute_update(parser.update());
                 } else if (stmt_type == "DROP") {
+                    if (parser.peek_next_keyword() == "VIEW") {
+                        return execute_drop_view(parser.drop_view());
+                    }
                     return execute_drop(parser.drop());
                 } else if (stmt_type == "SHOW") {
                     return execute_show(parser.show());
@@ -70,6 +79,9 @@ class Executor {
         std::string execute_create(const CreateTableStatement& stmt) {
             if (tables.count(stmt.table_name)) {
                 return "Error: table '" + stmt.table_name + "' already exists";
+            }
+            if (views.count(stmt.table_name)) {
+                return "Error: a view named '" + stmt.table_name + "' already exists";
             }
 
             tables.emplace(stmt.table_name, Table(stmt.table_name, stmt.columns));
@@ -697,6 +709,23 @@ class Executor {
                     }
                     results = std::move(filtered);
                 }
+            } else if (tables.find(stmt.table_name) == tables.end() && views.count(stmt.table_name)) {
+                // --- View expansion: execute the stored SELECT, then apply outer query on top ---
+                auto [view_rows, view_cols] = execute_select_internal(views[stmt.table_name]);
+                results = std::move(view_rows);
+
+                // Apply outer WHERE filter
+                if (stmt.where_expr.has_value()) {
+                    bool use_full = has_subqueries(stmt.where_expr.value());
+                    std::vector<Row> filtered;
+                    for (const auto& row : results) {
+                        if (use_full ? evaluate_where_full(row, stmt.where_expr.value())
+                                     : evaluate_where(row, stmt.where_expr.value())) {
+                            filtered.push_back(row);
+                        }
+                    }
+                    results = std::move(filtered);
+                }
             } else {
                 // --- Single table execution ---
                 auto it = tables.find(stmt.table_name);
@@ -1016,6 +1045,22 @@ class Executor {
                                 }
                             }
                         }
+                    } else if (views.count(stmt.table_name)) {
+                        // View: use the view's select column list for ordering
+                        const auto& view_sel = views[stmt.table_name];
+                        if (view_sel.columns.size() == 1 && view_sel.columns[0] == "*") {
+                            // View is SELECT * — get schema from underlying table
+                            auto tbl_it = tables.find(view_sel.table_name);
+                            if (tbl_it != tables.end()) {
+                                for (const auto& col_def : tbl_it->second.get_schema()) {
+                                    if (col_def.type != "VECTOR") {
+                                        col_names.push_back(col_def.name);
+                                    }
+                                }
+                            }
+                        } else {
+                            col_names = view_sel.columns;
+                        }
                     } else {
                         // Single table: use schema order
                         auto tbl_it = tables.find(stmt.table_name);
@@ -1087,15 +1132,29 @@ class Executor {
         }
 
         std::string execute_show(const ShowTablesStatement&) {
-            if (tables.empty()) return "(0 tables)";
+            if (tables.empty() && views.empty()) return "(0 tables)";
             std::string output = "Tables:\n";
             for (const auto& [name, table] : tables) {
-                output += "  " + name + "\n";
+                output += "  " + name + " (table)\n";
+            }
+            for (const auto& [name, sel] : views) {
+                output += "  " + name + " (view)\n";
             }
             return output;
         }
 
         std::string execute_describe(const DescribeStatement& stmt) {
+            // Check views first
+            auto view_it = views.find(stmt.table_name);
+            if (view_it != views.end()) {
+                auto [view_rows, view_cols] = execute_select_internal(view_it->second);
+                std::string output = "View '" + stmt.table_name + "':\n";
+                for (const auto& col : view_cols) {
+                    output += "  " + col + "\n";
+                }
+                return output;
+            }
+
             auto it = tables.find(stmt.table_name);
             if (it == tables.end()) {
                 return "Error: table '" + stmt.table_name + "' does not exist";
@@ -1240,6 +1299,26 @@ class Executor {
             }
 
             return format_table(results, col_names);
+        }
+
+        std::string execute_create_view(const CreateViewStatement& stmt) {
+            if (tables.count(stmt.view_name)) {
+                return "Error: a table named '" + stmt.view_name + "' already exists";
+            }
+            if (views.count(stmt.view_name)) {
+                return "Error: view '" + stmt.view_name + "' already exists";
+            }
+            views[stmt.view_name] = stmt.select_statement;
+            return "Created view '" + stmt.view_name + "'";
+        }
+
+        std::string execute_drop_view(const DropViewStatement& stmt) {
+            auto it = views.find(stmt.view_name);
+            if (it == views.end()) {
+                return "Error: view '" + stmt.view_name + "' does not exist";
+            }
+            views.erase(it);
+            return "Dropped view '" + stmt.view_name + "'";
         }
 
         std::string execute_truncate(const TruncateStatement& stmt) {
