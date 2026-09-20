@@ -62,7 +62,10 @@ class Lexer {
                 // Phase 16 additions
                 "DATE", "TIMESTAMP", "VARCHAR", "AUTO_INCREMENT",
                 "UPPER", "LOWER", "LENGTH", "SUBSTRING", "TRIM",
-                "CONCAT", "ABS", "ROUND", "CEIL", "FLOOR", "COALESCE"
+                "CONCAT", "ABS", "ROUND", "CEIL", "FLOOR", "COALESCE",
+                "LEFT", "RIGHT", "FULL", "OUTER",
+                "TRUNCATE", "EXISTS",
+                "UNION", "INTERSECT", "EXCEPT", "ALL"
             };
             return kw;
         }
