@@ -445,6 +445,34 @@ class Table {
                 filter.set(col_def.name, val.value(), id);
             }
 
+            // CHECK constraint enforcement
+            for (size_t i = 0; i < schema.size(); i++) {
+                if (schema[i].check_expr.empty()) continue;
+                auto val_it = row.find(schema[i].name);
+                if (!val_it->second.has_value()) continue; // NULL passes CHECK
+
+                // Parse check expression: "col op value " (trailing space from parser)
+                std::string check = schema[i].check_expr;
+                // Trim trailing whitespace
+                while (!check.empty() && std::isspace(check.back())) check.pop_back();
+
+                // Tokenize the check expression
+                std::istringstream iss(check);
+                std::string check_col, check_op, check_val;
+                iss >> check_col >> check_op >> check_val;
+
+                if (!check_col.empty() && !check_op.empty() && !check_val.empty()) {
+                    WhereCondition wc;
+                    wc.column = check_col;
+                    wc.op = check_op;
+                    wc.value = check_val;
+                    if (!evaluate_condition(row, wc)) {
+                        next_id--;
+                        throw std::runtime_error("Error: CHECK constraint failed for column '" + schema[i].name + "'");
+                    }
+                }
+            }
+
             rows.push_back(row);
             row_alive.push_back(true);
         }

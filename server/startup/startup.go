@@ -75,7 +75,8 @@ func isMutating(sql string) bool {
 		strings.HasPrefix(upper, "ALTER") ||
 		strings.HasPrefix(upper, "INSERT") ||
 		strings.HasPrefix(upper, "UPDATE") ||
-		strings.HasPrefix(upper, "DELETE")
+		strings.HasPrefix(upper, "DELETE") ||
+		strings.HasPrefix(upper, "TRUNCATE")
 }
 
 // Config holds configuration for starting the VecDB server.

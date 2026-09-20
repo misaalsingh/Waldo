@@ -103,8 +103,12 @@ struct SelectExprItem {
     std::string alias; // AS alias
 };
 
+// JOIN types
+enum class JoinType { INNER, LEFT, RIGHT, FULL };
+
 // JOIN table ON t1.col = t2.col
 struct JoinClause {
+    JoinType type = JoinType::INNER;
     std::string join_table;
     std::string join_table_alias;
     std::string left_table;
@@ -138,9 +142,13 @@ struct SelectStatement {
     // DISTINCT
     bool distinct = false;
 
-    // JOIN
-    bool has_join = false;
-    JoinClause join;
+    // JOINs (supports multiple)
+    std::vector<JoinClause> joins;
+
+    // Subquery source: FROM (SELECT ...) AS alias
+    bool has_subquery_source = false;
+    std::shared_ptr<SelectStatement> subquery_source;
+    std::string subquery_alias;
 };
 
 // INSERT INTO customers VALUES (1, 'Jim Jones', 25);
@@ -148,6 +156,8 @@ struct InsertStatement {
     std::string table_name;
     std::vector<std::string> columns;  // optional column list
     std::vector<std::vector<std::string>> value_rows;  // multi-row support
+    bool from_select = false;
+    std::shared_ptr<SelectStatement> select_source;  // for INSERT ... SELECT
 };
 
 // CREATE TABLE products (id INT, name TEXT, price FLOAT);
@@ -205,6 +215,20 @@ struct ShowTablesStatement {};
 
 // DESCRIBE table;
 struct DescribeStatement {
+    std::string table_name;
+};
+
+// Set operations
+enum class SetOpType { UNION, UNION_ALL, INTERSECT, EXCEPT };
+
+struct CompoundSelectStatement {
+    SelectStatement left;
+    SetOpType op;
+    SelectStatement right;
+};
+
+// TRUNCATE TABLE name;
+struct TruncateStatement {
     std::string table_name;
 };
 
@@ -284,6 +308,19 @@ class Parser {
 
         // parse_primary_condition: parenthesized expression or leaf condition (including SIMILAR)
         WhereExpr parse_primary_condition() {
+            // EXISTS (SELECT ...)
+            if (current_token().type == TokenType::KEYWORD && current_token().value == "EXISTS") {
+                advance(); // consume EXISTS
+                expect(TokenType::PUNCTUATION, "(");
+                WhereCondition cond;
+                cond.column = "__exists__";
+                cond.op = "EXISTS";
+                cond.has_subquery = true;
+                cond.subquery = std::make_shared<SelectStatement>(parse_select());
+                expect(TokenType::PUNCTUATION, ")");
+                return WhereExpr::make_condition(std::move(cond));
+            }
+
             // Parenthesized sub-expression
             if (current_token().type == TokenType::PUNCTUATION && current_token().value == "(") {
                 advance(); // skip (
@@ -362,10 +399,23 @@ class Parser {
                 return expr;
             }
 
-            // IN (v1, v2, ...)
+            // IN (v1, v2, ...) or IN (SELECT ...)
             if (current_token().type == TokenType::KEYWORD && current_token().value == "IN") {
                 advance(); // consume IN
                 expect(TokenType::PUNCTUATION, "(");
+
+                // Check for subquery: IN (SELECT ...)
+                if (current_token().type == TokenType::KEYWORD && current_token().value == "SELECT") {
+                    cond.op = "IN";
+                    cond.has_subquery = true;
+                    cond.subquery = std::make_shared<SelectStatement>(parse_select());
+                    expect(TokenType::PUNCTUATION, ")");
+                    WhereExpr expr = WhereExpr::make_condition(std::move(cond));
+                    if (negated) return WhereExpr::make_not(std::move(expr));
+                    return expr;
+                }
+
+                // Regular IN list
                 cond.op = "IN";
                 while (!(current_token().type == TokenType::PUNCTUATION && current_token().value == ")")) {
                     Token val = current_token();
@@ -616,47 +666,90 @@ class Parser {
             }
 
             expect(TokenType::KEYWORD, "FROM");
-            stmt.table_name = expect(TokenType::IDENTIFIER).value;
 
-            // Optional table alias
-            if (current_token().type == TokenType::KEYWORD && current_token().value == "AS") {
-                advance();
-                stmt.table_alias = expect(TokenType::IDENTIFIER).value;
-            } else if (current_token().type == TokenType::IDENTIFIER &&
-                       // Don't consume keywords that look like identifiers
-                       current_token().value != "WHERE" && current_token().value != "JOIN" &&
-                       current_token().value != "INNER" && current_token().value != "ORDER" &&
-                       current_token().value != "GROUP" && current_token().value != "LIMIT" &&
-                       current_token().value != "HAVING") {
-                // Implicit alias (no AS keyword) — only if it's actually an identifier
-                // Be careful: this could be ambiguous. Only do it if we see IDENTIFIER type.
-                // Actually this is fragile. Let's only support AS alias.
+            // FROM (SELECT ...) AS alias — subquery source
+            if (current_token().type == TokenType::PUNCTUATION && current_token().value == "(") {
+                advance(); // skip (
+                if (current_token().type == TokenType::KEYWORD && current_token().value == "SELECT") {
+                    stmt.has_subquery_source = true;
+                    stmt.subquery_source = std::make_shared<SelectStatement>(parse_select());
+                    expect(TokenType::PUNCTUATION, ")");
+                    // Alias is required for subquery sources
+                    if (current_token().type == TokenType::KEYWORD && current_token().value == "AS") {
+                        advance();
+                    }
+                    stmt.subquery_alias = expect(TokenType::IDENTIFIER).value;
+                    stmt.table_name = stmt.subquery_alias; // use alias as virtual table name
+                } else {
+                    throw std::runtime_error("Parse error: expected SELECT after FROM (");
+                }
+            } else {
+                stmt.table_name = expect(TokenType::IDENTIFIER).value;
+
+                // Optional table alias
+                if (current_token().type == TokenType::KEYWORD && current_token().value == "AS") {
+                    advance();
+                    stmt.table_alias = expect(TokenType::IDENTIFIER).value;
+                } else if (current_token().type == TokenType::IDENTIFIER &&
+                           // Don't consume keywords that look like identifiers
+                           current_token().value != "WHERE" && current_token().value != "JOIN" &&
+                           current_token().value != "INNER" && current_token().value != "LEFT" &&
+                           current_token().value != "RIGHT" && current_token().value != "FULL" &&
+                           current_token().value != "ORDER" &&
+                           current_token().value != "GROUP" && current_token().value != "LIMIT" &&
+                           current_token().value != "HAVING") {
+                    // Implicit alias (no AS keyword) — only if it's actually an identifier
+                    // Be careful: this could be ambiguous. Only do it if we see IDENTIFIER type.
+                    // Actually this is fragile. Let's only support AS alias.
+                }
             }
 
-            // Optional [INNER] JOIN table ON t1.col = t2.col
-            if (current_token().type == TokenType::KEYWORD &&
-                (current_token().value == "JOIN" || current_token().value == "INNER")) {
-                stmt.has_join = true;
-                if (current_token().value == "INNER") advance(); // skip INNER
+            // Optional JOIN clauses — supports multiple, and LEFT/RIGHT/FULL/INNER
+            while (current_token().type == TokenType::KEYWORD &&
+                   (current_token().value == "JOIN" || current_token().value == "INNER" ||
+                    current_token().value == "LEFT" || current_token().value == "RIGHT" ||
+                    current_token().value == "FULL")) {
+                JoinClause jc;
+
+                // Determine join type
+                if (current_token().value == "LEFT") {
+                    jc.type = JoinType::LEFT;
+                    advance();
+                    if (current_token().type == TokenType::KEYWORD && current_token().value == "OUTER") advance();
+                } else if (current_token().value == "RIGHT") {
+                    jc.type = JoinType::RIGHT;
+                    advance();
+                    if (current_token().type == TokenType::KEYWORD && current_token().value == "OUTER") advance();
+                } else if (current_token().value == "FULL") {
+                    jc.type = JoinType::FULL;
+                    advance();
+                    if (current_token().type == TokenType::KEYWORD && current_token().value == "OUTER") advance();
+                } else if (current_token().value == "INNER") {
+                    jc.type = JoinType::INNER;
+                    advance();
+                }
+
                 expect(TokenType::KEYWORD, "JOIN");
-                stmt.join.join_table = expect(TokenType::IDENTIFIER).value;
+                jc.join_table = expect(TokenType::IDENTIFIER).value;
 
                 // Optional join table alias
                 if (current_token().type == TokenType::KEYWORD && current_token().value == "AS") {
                     advance();
-                    stmt.join.join_table_alias = expect(TokenType::IDENTIFIER).value;
+                    jc.join_table_alias = expect(TokenType::IDENTIFIER).value;
                 }
 
                 expect(TokenType::KEYWORD, "ON");
 
                 // left_table.left_column = right_table.right_column
-                stmt.join.left_table = expect(TokenType::IDENTIFIER).value;
+                jc.left_table = expect(TokenType::IDENTIFIER).value;
                 expect(TokenType::PUNCTUATION, ".");
-                stmt.join.left_column = expect(TokenType::IDENTIFIER).value;
+                jc.left_column = expect(TokenType::IDENTIFIER).value;
                 expect(TokenType::OPERATOR, "=");
-                stmt.join.right_table = expect(TokenType::IDENTIFIER).value;
+                jc.right_table = expect(TokenType::IDENTIFIER).value;
                 expect(TokenType::PUNCTUATION, ".");
-                stmt.join.right_column = expect(TokenType::IDENTIFIER).value;
+                jc.right_column = expect(TokenType::IDENTIFIER).value;
+
+                stmt.joins.push_back(jc);
             }
 
             // Optional WHERE
@@ -744,6 +837,13 @@ class Parser {
                     advance(); // skip identifier or comma
                 }
                 expect(TokenType::PUNCTUATION, ")");
+            }
+
+            // INSERT ... SELECT or INSERT ... VALUES
+            if (current_token().type == TokenType::KEYWORD && current_token().value == "SELECT") {
+                stmt.from_select = true;
+                stmt.select_source = std::make_shared<SelectStatement>(parse_select());
+                return stmt;
             }
 
             expect(TokenType::KEYWORD, "VALUES");
@@ -1055,6 +1155,47 @@ class Parser {
             return stmt;
         }
 
+        // Check if a set operation keyword follows
+        bool is_set_op() {
+            Token t = current_token();
+            return t.type == TokenType::KEYWORD &&
+                   (t.value == "UNION" || t.value == "INTERSECT" || t.value == "EXCEPT");
+        }
+
+        // Parse a compound SELECT: SELECT ... UNION/INTERSECT/EXCEPT [ALL] SELECT ...
+        CompoundSelectStatement parse_compound(SelectStatement left) {
+            CompoundSelectStatement stmt;
+            stmt.left = std::move(left);
+
+            Token op = current_token();
+            advance(); // consume UNION/INTERSECT/EXCEPT
+
+            if (op.value == "UNION") {
+                if (current_token().type == TokenType::KEYWORD && current_token().value == "ALL") {
+                    advance();
+                    stmt.op = SetOpType::UNION_ALL;
+                } else {
+                    stmt.op = SetOpType::UNION;
+                }
+            } else if (op.value == "INTERSECT") {
+                stmt.op = SetOpType::INTERSECT;
+            } else if (op.value == "EXCEPT") {
+                stmt.op = SetOpType::EXCEPT;
+            }
+
+            stmt.right = parse_select();
+            return stmt;
+        }
+
+        // TRUNCATE TABLE name;
+        TruncateStatement parse_truncate() {
+            TruncateStatement stmt;
+            expect(TokenType::KEYWORD, "TRUNCATE");
+            expect(TokenType::KEYWORD, "TABLE");
+            stmt.table_name = expect(TokenType::IDENTIFIER).value;
+            return stmt;
+        }
+
         // Check if a keyword is a built-in function (not an aggregate)
         static bool is_builtin_function(const std::string& name) {
             static const std::unordered_set<std::string> funcs = {
@@ -1158,6 +1299,9 @@ class Parser {
         ShowTablesStatement show() { return parse_show(); }
         DescribeStatement describe() { return parse_describe(); }
         AlterTableStatement alter() { return parse_alter(); }
+        TruncateStatement truncate() { return parse_truncate(); }
+        bool has_set_op() { return is_set_op(); }
+        CompoundSelectStatement compound(SelectStatement left) { return parse_compound(std::move(left)); }
 };
 
 #endif

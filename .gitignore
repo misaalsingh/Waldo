@@ -18,6 +18,7 @@ build/
 # Environment
 .env
 *.env
+.mcp.json
 
 # Go
 vendor/

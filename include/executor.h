@@ -34,7 +34,11 @@ class Executor {
                 } else if (stmt_type == "INSERT") {
                     return execute_insert(parser.insert());
                 } else if (stmt_type == "SELECT") {
-                    return execute_select(parser.select());
+                    auto sel = parser.select();
+                    if (parser.has_set_op()) {
+                        return execute_compound(parser.compound(std::move(sel)));
+                    }
+                    return execute_select(sel);
                 } else if (stmt_type == "DELETE") {
                     return execute_delete(parser.del());
                 } else if (stmt_type == "UPDATE") {
@@ -47,6 +51,8 @@ class Executor {
                     return execute_describe(parser.describe());
                 } else if (stmt_type == "ALTER") {
                     return execute_alter(parser.alter());
+                } else if (stmt_type == "TRUNCATE") {
+                    return execute_truncate(parser.truncate());
                 } else {
                     return "Error: unknown statement type '" + stmt_type + "'";
                 }
@@ -98,6 +104,55 @@ class Executor {
             Table& table = it->second;
             const auto& schema = table.get_schema();
             int total_inserted = 0;
+
+            // INSERT ... SELECT: execute the source query and insert each row
+            if (stmt.from_select && stmt.select_source) {
+                auto [src_rows, src_cols] = execute_select_internal(*stmt.select_source);
+                for (const auto& src_row : src_rows) {
+                    std::vector<std::optional<std::string>> final_values;
+
+                    if (!stmt.columns.empty()) {
+                        // Column-list INSERT: map by column name
+                        final_values.resize(schema.size());
+                        for (size_t i = 0; i < schema.size(); i++) {
+                            if (schema[i].has_default) {
+                                final_values[i] = "__DEFAULT__";
+                            } else {
+                                final_values[i] = "__NULL__";
+                            }
+                        }
+                        for (size_t j = 0; j < stmt.columns.size() && j < src_cols.size(); j++) {
+                            for (size_t k = 0; k < schema.size(); k++) {
+                                if (schema[k].name == stmt.columns[j]) {
+                                    auto val_it = src_row.find(src_cols[j]);
+                                    if (val_it != src_row.end() && val_it->second.has_value()) {
+                                        final_values[k] = val_it->second.value();
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                    } else {
+                        // No column list: map positionally
+                        for (size_t j = 0; j < src_cols.size() && j < schema.size(); j++) {
+                            auto val_it = src_row.find(src_cols[j]);
+                            if (val_it != src_row.end() && val_it->second.has_value()) {
+                                final_values.push_back(val_it->second.value());
+                            } else {
+                                final_values.push_back("__NULL__");
+                            }
+                        }
+                        // Pad remaining columns
+                        while (final_values.size() < schema.size()) {
+                            final_values.push_back("__NULL__");
+                        }
+                    }
+
+                    table.insert_row(final_values);
+                    total_inserted++;
+                }
+                return "Inserted " + std::to_string(total_inserted) + " row(s) into '" + stmt.table_name + "'";
+            }
 
             for (const auto& raw_values : stmt.value_rows) {
                 std::vector<std::optional<std::string>> final_values;
@@ -415,57 +470,228 @@ class Executor {
             return std::nullopt;
         }
 
-        std::string execute_select(const SelectStatement& stmt) {
+        // Evaluate a WHERE condition that may contain subqueries
+        bool evaluate_subquery_condition(const Row& row, const WhereCondition& cond) {
+            if (!cond.has_subquery || !cond.subquery) {
+                return evaluate_condition(row, cond);
+            }
+
+            if (cond.op == "EXISTS") {
+                auto [sub_rows, sub_cols] = execute_select_internal(*cond.subquery);
+                return !sub_rows.empty();
+            }
+
+            if (cond.op == "IN") {
+                auto [sub_rows, sub_cols] = execute_select_internal(*cond.subquery);
+                // Get column value from current row
+                auto it = row.find(cond.column);
+                if (it == row.end() || !it->second.has_value()) return false;
+                const std::string& val = it->second.value();
+                // Check if value exists in first column of subquery results
+                for (const auto& sub_row : sub_rows) {
+                    if (!sub_cols.empty()) {
+                        auto sub_it = sub_row.find(sub_cols[0]);
+                        if (sub_it != sub_row.end() && sub_it->second.has_value() &&
+                            sub_it->second.value() == val) {
+                            return true;
+                        }
+                    }
+                }
+                return false;
+            }
+
+            return evaluate_condition(row, cond);
+        }
+
+        // Evaluate a full WhereExpr tree, with subquery support
+        bool evaluate_where_full(const Row& row, const WhereExpr& expr) {
+            switch (expr.type) {
+                case WhereExpr::Type::CONDITION:
+                    if (expr.condition.op == "SIMILAR") return true;
+                    if (expr.condition.has_subquery) {
+                        return evaluate_subquery_condition(row, expr.condition);
+                    }
+                    return evaluate_condition(row, expr.condition);
+                case WhereExpr::Type::AND:
+                    for (const auto& child : expr.children) {
+                        if (!evaluate_where_full(row, child)) return false;
+                    }
+                    return true;
+                case WhereExpr::Type::OR:
+                    for (const auto& child : expr.children) {
+                        if (evaluate_where_full(row, child)) return true;
+                    }
+                    return false;
+                case WhereExpr::Type::NOT:
+                    return !evaluate_where_full(row, expr.children[0]);
+            }
+            return false;
+        }
+
+        // Check if a WhereExpr tree contains any subqueries
+        static bool has_subqueries(const WhereExpr& expr) {
+            if (expr.type == WhereExpr::Type::CONDITION) {
+                return expr.condition.has_subquery;
+            }
+            for (const auto& child : expr.children) {
+                if (has_subqueries(child)) return true;
+            }
+            return false;
+        }
+
+        // Internal: returns rows + column names (used by INSERT...SELECT and subqueries)
+        std::pair<std::vector<Row>, std::vector<std::string>> execute_select_internal(const SelectStatement& stmt) {
             std::vector<Row> results;
 
-            if (stmt.has_join) {
-                // --- JOIN execution ---
-                auto left_it = tables.find(stmt.table_name);
-                if (left_it == tables.end())
-                    return "Error: table '" + stmt.table_name + "' does not exist";
-                auto right_it = tables.find(stmt.join.join_table);
-                if (right_it == tables.end())
-                    return "Error: table '" + stmt.join.join_table + "' does not exist";
+            if (!stmt.joins.empty()) {
+                // --- Multi-JOIN execution with LEFT/RIGHT/FULL support ---
+                auto base_it = tables.find(stmt.table_name);
+                if (base_it == tables.end())
+                    throw std::runtime_error("table '" + stmt.table_name + "' does not exist");
 
-                // Fetch all rows from both tables (no filter, no limit)
+                // Start with all rows from the base table, prefixed
                 std::vector<float> no_vec;
-                auto left_rows = left_it->second.select_rows({"*"}, std::nullopt, no_vec, false, -1);
-                auto right_rows = right_it->second.select_rows({"*"}, std::nullopt, no_vec, false, -1);
+                auto base_rows = base_it->second.select_rows({"*"}, std::nullopt, no_vec, false, -1);
+                std::string base_name = stmt.table_name;
 
-                // Nested loop join
-                for (const auto& lrow : left_rows) {
-                    for (const auto& rrow : right_rows) {
-                        // Check join condition
-                        auto lit = lrow.find(stmt.join.left_column);
-                        auto rit = rrow.find(stmt.join.right_column);
-                        if (lit == lrow.end() || rit == rrow.end()) continue;
-                        if (!lit->second.has_value() || !rit->second.has_value()) continue;
-                        if (lit->second.value() != rit->second.value()) continue;
+                // Track which table names are in the running result (for column prefixing)
+                std::vector<std::string> joined_tables = { base_name };
 
-                        // Merge rows with prefixed and unprefixed keys
-                        Row merged;
-                        for (const auto& [k, v] : lrow) {
-                            if (k == "_id") continue;
-                            merged[k] = v;
-                            merged[stmt.table_name + "." + k] = v;
+                // Prefix base rows
+                for (auto& row : base_rows) {
+                    Row prefixed;
+                    for (const auto& [k, v] : row) {
+                        if (k == "_id") continue;
+                        prefixed[k] = v;
+                        prefixed[base_name + "." + k] = v;
+                    }
+                    row = std::move(prefixed);
+                }
+
+                results = std::move(base_rows);
+
+                // Iteratively join each table
+                for (const auto& jc : stmt.joins) {
+                    auto right_it = tables.find(jc.join_table);
+                    if (right_it == tables.end())
+                        throw std::runtime_error("table '" + jc.join_table + "' does not exist");
+
+                    auto right_rows = right_it->second.select_rows({"*"}, std::nullopt, no_vec, false, -1);
+                    std::string right_name = jc.join_table;
+                    // Use alias if provided
+                    std::string right_label = jc.join_table_alias.empty() ? right_name : jc.join_table_alias;
+
+                    // Get right table schema for NULL-filling
+                    const auto& right_schema = right_it->second.get_schema();
+
+                    std::vector<Row> joined;
+                    std::vector<bool> left_matched(results.size(), false);
+                    std::vector<bool> right_matched(right_rows.size(), false);
+
+                    // Resolve join column names — they might be prefixed (t1.col) or unprefixed
+                    std::string left_col = jc.left_column;
+                    std::string right_col = jc.right_column;
+                    // If left_table is specified in the ON clause, use prefixed form
+                    std::string left_lookup = jc.left_table.empty() ? left_col : jc.left_table + "." + left_col;
+                    std::string right_lookup = jc.right_table.empty() ? right_col : jc.right_table + "." + right_col;
+
+                    for (size_t li = 0; li < results.size(); li++) {
+                        const auto& lrow = results[li];
+                        bool found_match = false;
+
+                        for (size_t ri = 0; ri < right_rows.size(); ri++) {
+                            const auto& rrow = right_rows[ri];
+
+                            // Get left join key — try prefixed first, then unprefixed
+                            auto l_it = lrow.find(left_lookup);
+                            if (l_it == lrow.end()) l_it = lrow.find(left_col);
+                            // Get right join key
+                            auto r_it = rrow.find(right_col);
+
+                            if (l_it == lrow.end() || r_it == rrow.end()) continue;
+                            if (!l_it->second.has_value() || !r_it->second.has_value()) continue;
+                            if (l_it->second.value() != r_it->second.value()) continue;
+
+                            // Match found — merge rows
+                            found_match = true;
+                            left_matched[li] = true;
+                            right_matched[ri] = true;
+
+                            Row merged = lrow;
+                            for (const auto& [k, v] : rrow) {
+                                if (k == "_id") continue;
+                                merged[right_label + "." + k] = v;
+                                if (merged.find(k) == merged.end()) {
+                                    merged[k] = v;
+                                }
+                            }
+                            joined.push_back(merged);
                         }
-                        for (const auto& [k, v] : rrow) {
-                            if (k == "_id") continue;
-                            merged[stmt.join.join_table + "." + k] = v;
-                            // Only set unprefixed if no conflict
-                            if (merged.find(k) == merged.end()) {
+
+                        // LEFT or FULL: emit unmatched left rows with NULLs for right
+                        if (!found_match && (jc.type == JoinType::LEFT || jc.type == JoinType::FULL)) {
+                            Row merged = lrow;
+                            for (const auto& col_def : right_schema) {
+                                if (col_def.type == "VECTOR") continue;
+                                merged[right_label + "." + col_def.name] = std::nullopt;
+                                if (merged.find(col_def.name) == merged.end()) {
+                                    merged[col_def.name] = std::nullopt;
+                                }
+                            }
+                            joined.push_back(merged);
+                        }
+                    }
+
+                    // RIGHT or FULL: emit unmatched right rows with NULLs for left
+                    if (jc.type == JoinType::RIGHT || jc.type == JoinType::FULL) {
+                        for (size_t ri = 0; ri < right_rows.size(); ri++) {
+                            if (right_matched[ri]) continue;
+
+                            Row merged;
+                            // NULL-fill all columns from previously joined tables
+                            if (!results.empty()) {
+                                for (const auto& [k, v] : results[0]) {
+                                    merged[k] = std::nullopt;
+                                }
+                            }
+                            // Add right row values
+                            for (const auto& [k, v] : right_rows[ri]) {
+                                if (k == "_id") continue;
+                                merged[right_label + "." + k] = v;
                                 merged[k] = v;
                             }
+                            joined.push_back(merged);
                         }
-                        results.push_back(merged);
                     }
+
+                    results = std::move(joined);
+                    joined_tables.push_back(right_label);
                 }
 
                 // Apply WHERE conditions on merged results
                 if (stmt.where_expr.has_value()) {
+                    bool use_full = has_subqueries(stmt.where_expr.value());
                     std::vector<Row> filtered;
                     for (const auto& row : results) {
-                        if (evaluate_where(row, stmt.where_expr.value())) {
+                        if (use_full ? evaluate_where_full(row, stmt.where_expr.value())
+                                     : evaluate_where(row, stmt.where_expr.value())) {
+                            filtered.push_back(row);
+                        }
+                    }
+                    results = std::move(filtered);
+                }
+            } else if (stmt.has_subquery_source && stmt.subquery_source) {
+                // --- FROM (SELECT ...) AS alias — subquery source ---
+                auto [sub_rows, sub_cols] = execute_select_internal(*stmt.subquery_source);
+                results = std::move(sub_rows);
+
+                // Apply WHERE filter (with subquery support)
+                if (stmt.where_expr.has_value()) {
+                    bool use_full = has_subqueries(stmt.where_expr.value());
+                    std::vector<Row> filtered;
+                    for (const auto& row : results) {
+                        if (use_full ? evaluate_where_full(row, stmt.where_expr.value())
+                                     : evaluate_where(row, stmt.where_expr.value())) {
                             filtered.push_back(row);
                         }
                     }
@@ -475,15 +701,18 @@ class Executor {
                 // --- Single table execution ---
                 auto it = tables.find(stmt.table_name);
                 if (it == tables.end())
-                    return "Error: table '" + stmt.table_name + "' does not exist";
+                    throw std::runtime_error("table '" + stmt.table_name + "' does not exist");
+
+                // Check if WHERE has subqueries — if so, we need full eval in post-processing
+                bool where_has_subqueries = stmt.where_expr.has_value() && has_subqueries(stmt.where_expr.value());
 
                 // When ORDER BY is present, fetch all rows (sort needs everything)
                 int fetch_limit = (!stmt.order_by_column.empty() || stmt.has_aggregates ||
-                                   !stmt.group_by_columns.empty() || stmt.distinct)
+                                   !stmt.group_by_columns.empty() || stmt.distinct || where_has_subqueries)
                     ? -1 : stmt.limit;
 
                 // For aggregates/group by, always fetch all columns
-                bool need_all_cols = stmt.has_aggregates || !stmt.group_by_columns.empty();
+                bool need_all_cols = stmt.has_aggregates || !stmt.group_by_columns.empty() || where_has_subqueries;
                 // Also need all cols if we have expressions (arithmetic, CASE)
                 for (const auto& expr : stmt.select_exprs) {
                     if (expr.kind == SelectExprItem::Kind::ARITHMETIC ||
@@ -497,13 +726,27 @@ class Executor {
                 std::vector<std::string> fetch_cols = need_all_cols
                     ? std::vector<std::string>{"*"} : stmt.columns;
 
+                // Pass WHERE to table only if it doesn't have subqueries
+                auto table_where = where_has_subqueries ? std::nullopt : stmt.where_expr;
+
                 results = it->second.select_rows(
                     fetch_cols,
-                    stmt.where_expr,
+                    table_where,
                     stmt.similar_vector,
                     stmt.has_similar,
                     fetch_limit
                 );
+
+                // Post-filter with subquery-aware evaluator
+                if (where_has_subqueries && stmt.where_expr.has_value()) {
+                    std::vector<Row> filtered;
+                    for (const auto& row : results) {
+                        if (evaluate_where_full(row, stmt.where_expr.value())) {
+                            filtered.push_back(row);
+                        }
+                    }
+                    results = std::move(filtered);
+                }
             }
 
             // --- GROUP BY + Aggregates ---
@@ -748,18 +991,56 @@ class Executor {
                 col_names = stmt.columns;
             } else if (stmt.columns.size() == 1 && stmt.columns[0] == "*") {
                 if (!results.empty()) {
-                    // Use schema order if we can find the table
-                    auto tbl_it = tables.find(stmt.table_name);
-                    if (tbl_it != tables.end()) {
-                        for (const auto& col_def : tbl_it->second.get_schema()) {
-                            if (col_def.type != "VECTOR") {
-                                col_names.push_back(col_def.name);
+                    if (!stmt.joins.empty()) {
+                        // Multi-table JOIN: use prefixed column names in schema order
+                        // Base table columns
+                        auto tbl_it = tables.find(stmt.table_name);
+                        if (tbl_it != tables.end()) {
+                            for (const auto& col_def : tbl_it->second.get_schema()) {
+                                if (col_def.type != "VECTOR") {
+                                    std::string prefixed = stmt.table_name + "." + col_def.name;
+                                    col_names.push_back(prefixed);
+                                }
+                            }
+                        }
+                        // Joined table columns
+                        for (const auto& jc : stmt.joins) {
+                            std::string label = jc.join_table_alias.empty() ? jc.join_table : jc.join_table_alias;
+                            auto jt_it = tables.find(jc.join_table);
+                            if (jt_it != tables.end()) {
+                                for (const auto& col_def : jt_it->second.get_schema()) {
+                                    if (col_def.type != "VECTOR") {
+                                        std::string prefixed = label + "." + col_def.name;
+                                        col_names.push_back(prefixed);
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        // Single table: use schema order
+                        auto tbl_it = tables.find(stmt.table_name);
+                        if (tbl_it != tables.end()) {
+                            for (const auto& col_def : tbl_it->second.get_schema()) {
+                                if (col_def.type != "VECTOR") {
+                                    col_names.push_back(col_def.name);
+                                }
                             }
                         }
                     }
-                    // Add any extra keys from the result that aren't in schema (like _distance)
+                    // Add any extra keys from the result that aren't in col_names (like _distance)
                     for (const auto& [key, val] : results[0]) {
                         if (std::find(col_names.begin(), col_names.end(), key) == col_names.end() && key != "_id") {
+                            // Skip unprefixed duplicates in JOIN mode
+                            if (!stmt.joins.empty()) {
+                                bool is_unprefixed_dup = false;
+                                for (const auto& cn : col_names) {
+                                    if (cn.size() > key.size() && cn.substr(cn.size() - key.size() - 1) == "." + key) {
+                                        is_unprefixed_dup = true;
+                                        break;
+                                    }
+                                }
+                                if (is_unprefixed_dup) continue;
+                            }
                             col_names.push_back(key);
                         }
                     }
@@ -768,6 +1049,11 @@ class Executor {
                 col_names = stmt.columns;
             }
 
+            return {results, col_names};
+        }
+
+        std::string execute_select(const SelectStatement& stmt) {
+            auto [results, col_names] = execute_select_internal(stmt);
             return format_table(results, col_names);
         }
 
@@ -851,6 +1137,121 @@ class Executor {
                 it->second.alter_drop_column(stmt.drop_column);
                 return "Dropped column '" + stmt.drop_column + "' from '" + stmt.table_name + "'";
             }
+        }
+
+        std::string execute_compound(const CompoundSelectStatement& stmt) {
+            auto [left_rows, left_cols] = execute_select_internal(stmt.left);
+            auto [right_rows, right_cols] = execute_select_internal(stmt.right);
+
+            // Validate same column count
+            if (left_cols.size() != right_cols.size()) {
+                return "Error: UNION/INTERSECT/EXCEPT requires same number of columns";
+            }
+
+            // Use left column names for output
+            std::vector<std::string> col_names = left_cols;
+
+            // Normalize right rows to use left column names
+            std::vector<Row> norm_right;
+            for (const auto& rrow : right_rows) {
+                Row norm;
+                for (size_t i = 0; i < right_cols.size(); i++) {
+                    auto it = rrow.find(right_cols[i]);
+                    if (it != rrow.end()) {
+                        norm[left_cols[i]] = it->second;
+                    } else {
+                        norm[left_cols[i]] = std::nullopt;
+                    }
+                }
+                norm_right.push_back(norm);
+            }
+
+            // Helper: build a dedup key from a row
+            auto make_key = [&](const Row& row) {
+                std::string key;
+                for (const auto& col : col_names) {
+                    auto it = row.find(col);
+                    if (it != row.end() && it->second.has_value()) {
+                        key += it->second.value();
+                    } else {
+                        key += "NULL";
+                    }
+                    key += "|";
+                }
+                return key;
+            };
+
+            std::vector<Row> results;
+
+            switch (stmt.op) {
+                case SetOpType::UNION_ALL: {
+                    // Concatenate both result sets
+                    results = left_rows;
+                    results.insert(results.end(), norm_right.begin(), norm_right.end());
+                    break;
+                }
+                case SetOpType::UNION: {
+                    // Concatenate + deduplicate
+                    std::unordered_set<std::string> seen;
+                    for (const auto& row : left_rows) {
+                        std::string key = make_key(row);
+                        if (seen.insert(key).second) {
+                            results.push_back(row);
+                        }
+                    }
+                    for (const auto& row : norm_right) {
+                        std::string key = make_key(row);
+                        if (seen.insert(key).second) {
+                            results.push_back(row);
+                        }
+                    }
+                    break;
+                }
+                case SetOpType::INTERSECT: {
+                    // Keep rows present in both
+                    std::unordered_set<std::string> right_keys;
+                    for (const auto& row : norm_right) {
+                        right_keys.insert(make_key(row));
+                    }
+                    std::unordered_set<std::string> seen;
+                    for (const auto& row : left_rows) {
+                        std::string key = make_key(row);
+                        if (right_keys.count(key) && seen.insert(key).second) {
+                            results.push_back(row);
+                        }
+                    }
+                    break;
+                }
+                case SetOpType::EXCEPT: {
+                    // Keep rows from left not in right
+                    std::unordered_set<std::string> right_keys;
+                    for (const auto& row : norm_right) {
+                        right_keys.insert(make_key(row));
+                    }
+                    std::unordered_set<std::string> seen;
+                    for (const auto& row : left_rows) {
+                        std::string key = make_key(row);
+                        if (!right_keys.count(key) && seen.insert(key).second) {
+                            results.push_back(row);
+                        }
+                    }
+                    break;
+                }
+            }
+
+            return format_table(results, col_names);
+        }
+
+        std::string execute_truncate(const TruncateStatement& stmt) {
+            auto it = tables.find(stmt.table_name);
+            if (it == tables.end()) {
+                return "Error: table '" + stmt.table_name + "' does not exist";
+            }
+            // Preserve schema, replace with a fresh table
+            auto schema = it->second.get_schema();
+            tables.erase(it);
+            tables.emplace(stmt.table_name, Table(stmt.table_name, schema));
+            return "Truncated table '" + stmt.table_name + "'";
         }
 };
 
