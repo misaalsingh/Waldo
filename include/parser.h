@@ -241,6 +241,17 @@ struct AlterTableStatement {
     std::string drop_column;   // for DROP COLUMN
 };
 
+// CREATE VIEW name AS SELECT ...;
+struct CreateViewStatement {
+    std::string view_name;
+    SelectStatement select_statement;
+};
+
+// DROP VIEW name;
+struct DropViewStatement {
+    std::string view_name;
+};
+
 class Parser {
     private:
         std::vector<Token> tokens;
@@ -1196,6 +1207,26 @@ class Parser {
             return stmt;
         }
 
+        // CREATE VIEW name AS SELECT ...;
+        CreateViewStatement parse_create_view() {
+            CreateViewStatement stmt;
+            expect(TokenType::KEYWORD, "CREATE");
+            expect(TokenType::KEYWORD, "VIEW");
+            stmt.view_name = expect(TokenType::IDENTIFIER).value;
+            expect(TokenType::KEYWORD, "AS");
+            stmt.select_statement = parse_select();
+            return stmt;
+        }
+
+        // DROP VIEW name;
+        DropViewStatement parse_drop_view() {
+            DropViewStatement stmt;
+            expect(TokenType::KEYWORD, "DROP");
+            expect(TokenType::KEYWORD, "VIEW");
+            stmt.view_name = expect(TokenType::IDENTIFIER).value;
+            return stmt;
+        }
+
         // Check if a keyword is a built-in function (not an aggregate)
         static bool is_builtin_function(const std::string& name) {
             static const std::unordered_set<std::string> funcs = {
@@ -1300,6 +1331,15 @@ class Parser {
         DescribeStatement describe() { return parse_describe(); }
         AlterTableStatement alter() { return parse_alter(); }
         TruncateStatement truncate() { return parse_truncate(); }
+        CreateViewStatement create_view() { return parse_create_view(); }
+        DropViewStatement drop_view() { return parse_drop_view(); }
+        // Peek at the token after the current one (for CREATE VIEW vs CREATE TABLE dispatch)
+        std::string peek_next_keyword() {
+            if (pos + 1 < tokens.size() && tokens[pos + 1].type == TokenType::KEYWORD) {
+                return tokens[pos + 1].value;
+            }
+            return "";
+        }
         bool has_set_op() { return is_set_op(); }
         CompoundSelectStatement compound(SelectStatement left) { return parse_compound(std::move(left)); }
 };
