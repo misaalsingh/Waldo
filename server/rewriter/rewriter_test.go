@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+
+	"github.com/vecdb/vecdb/server/embedding"
 )
 
 // mockEmbedder returns a fixed vector for any input.
@@ -21,9 +23,14 @@ func (m *mockEmbedder) Embed(text string) ([]float32, error) {
 
 func (m *mockEmbedder) Dimensions() int { return m.dims }
 
+// testRegistry creates a registry with a single mock model for testing.
+func testRegistry(dims int) *embedding.Registry {
+	return embedding.NewTestRegistry("test-model", &mockEmbedder{dims: dims})
+}
+
 func TestRewriteCreate(t *testing.T) {
 	schema := NewSchemaTracker()
-	rw := NewRewriter(&mockEmbedder{dims: 3}, schema)
+	rw := NewRewriter(testRegistry(3), schema)
 
 	sql := "CREATE TABLE docs (id INT, content TEXT EMBED);"
 	result, err := rw.RewriteCreate(sql)
@@ -57,9 +64,32 @@ func TestRewriteCreate(t *testing.T) {
 	}
 }
 
+func TestRewriteCreateWithModel(t *testing.T) {
+	schema := NewSchemaTracker()
+	rw := NewRewriter(testRegistry(3), schema)
+
+	sql := "CREATE TABLE docs (id INT, content TEXT EMBED(test-model));"
+	result, err := rw.RewriteCreate(sql)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	if !strings.Contains(result, "__vec_content VECTOR(3)") {
+		t.Errorf("expected '__vec_content VECTOR(3)', got: %s", result)
+	}
+
+	s := schema.Get("docs")
+	if s == nil {
+		t.Fatal("schema not registered")
+	}
+	if s.EmbedColumn.ModelName != "test-model" {
+		t.Errorf("expected model 'test-model', got '%s'", s.EmbedColumn.ModelName)
+	}
+}
+
 func TestRewriteCreateNoEmbed(t *testing.T) {
 	schema := NewSchemaTracker()
-	rw := NewRewriter(&mockEmbedder{dims: 3}, schema)
+	rw := NewRewriter(testRegistry(3), schema)
 
 	sql := "CREATE TABLE users (id INT, name TEXT);"
 	result, err := rw.RewriteCreate(sql)
@@ -73,7 +103,7 @@ func TestRewriteCreateNoEmbed(t *testing.T) {
 
 func TestRewriteCreateMultipleEmbedError(t *testing.T) {
 	schema := NewSchemaTracker()
-	rw := NewRewriter(&mockEmbedder{dims: 3}, schema)
+	rw := NewRewriter(testRegistry(3), schema)
 
 	sql := "CREATE TABLE docs (id INT, a TEXT EMBED, b TEXT EMBED);"
 	_, err := rw.RewriteCreate(sql)
@@ -84,7 +114,7 @@ func TestRewriteCreateMultipleEmbedError(t *testing.T) {
 
 func TestRewriteInsert(t *testing.T) {
 	schema := NewSchemaTracker()
-	rw := NewRewriter(&mockEmbedder{dims: 3}, schema)
+	rw := NewRewriter(testRegistry(3), schema)
 
 	// Register schema first
 	schema.Register(&TableSchema{
@@ -94,6 +124,7 @@ func TestRewriteInsert(t *testing.T) {
 			VecColumnName: "__vec_content",
 			ColumnIndex:   1,
 			Dims:          3,
+			ModelName:     "test-model",
 		},
 		TotalColumns: 3,
 	})
@@ -116,7 +147,7 @@ func TestRewriteInsert(t *testing.T) {
 
 func TestRewriteInsertNoEmbed(t *testing.T) {
 	schema := NewSchemaTracker()
-	rw := NewRewriter(&mockEmbedder{dims: 3}, schema)
+	rw := NewRewriter(testRegistry(3), schema)
 
 	sql := "INSERT INTO users VALUES (1, 'alice');"
 	result, err := rw.RewriteInsert(sql)
@@ -130,7 +161,20 @@ func TestRewriteInsertNoEmbed(t *testing.T) {
 
 func TestRewriteSelect(t *testing.T) {
 	schema := NewSchemaTracker()
-	rw := NewRewriter(&mockEmbedder{dims: 3}, schema)
+	rw := NewRewriter(testRegistry(3), schema)
+
+	// Register schema so the model can be looked up
+	schema.Register(&TableSchema{
+		TableName: "docs",
+		EmbedColumn: &EmbedColumnInfo{
+			ColumnName:    "content",
+			VecColumnName: "__vec_content",
+			ColumnIndex:   1,
+			Dims:          3,
+			ModelName:     "test-model",
+		},
+		TotalColumns: 3,
+	})
 
 	sql := "SELECT id, content FROM docs WHERE content SIMILAR TO 'fuzzy animals' LIMIT 5;"
 	result, err := rw.RewriteSelect(sql)
@@ -152,7 +196,7 @@ func TestRewriteSelect(t *testing.T) {
 
 func TestRewriteSelectNoSimilarTo(t *testing.T) {
 	schema := NewSchemaTracker()
-	rw := NewRewriter(&mockEmbedder{dims: 3}, schema)
+	rw := NewRewriter(testRegistry(3), schema)
 
 	sql := "SELECT * FROM users WHERE age > 20;"
 	result, err := rw.RewriteSelect(sql)
@@ -166,7 +210,7 @@ func TestRewriteSelectNoSimilarTo(t *testing.T) {
 
 func TestRewriteDrop(t *testing.T) {
 	schema := NewSchemaTracker()
-	rw := NewRewriter(&mockEmbedder{dims: 3}, schema)
+	rw := NewRewriter(testRegistry(3), schema)
 
 	schema.Register(&TableSchema{TableName: "docs"})
 	if schema.Get("docs") == nil {
@@ -185,7 +229,7 @@ func TestRewriteDrop(t *testing.T) {
 
 func TestRewriteDispatch(t *testing.T) {
 	schema := NewSchemaTracker()
-	rw := NewRewriter(&mockEmbedder{dims: 3}, schema)
+	rw := NewRewriter(testRegistry(3), schema)
 
 	// UPDATE should pass through unchanged
 	sql := "UPDATE users SET name = 'bob' WHERE id = 1;"

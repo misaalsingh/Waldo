@@ -24,10 +24,13 @@ func main() {
 		dataDir = home + "/.waldo/data"
 	}
 
+	modelsPath := os.Getenv("WALDO_MODELS_PATH")
+
 	cfg := startup.Config{
-		Port:    port,
-		APIKey:  apiKey,
-		DataDir: dataDir,
+		Port:       port,
+		APIKey:     apiKey,
+		DataDir:    dataDir,
+		ModelsPath: modelsPath,
 	}
 
 	// If launched by waldo, a user store path is provided

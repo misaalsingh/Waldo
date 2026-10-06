@@ -8,6 +8,7 @@ type EmbedColumnInfo struct {
 	VecColumnName string // generated vector column (e.g. "__vec_content")
 	ColumnIndex   int    // position in the original column list
 	Dims          int    // embedding dimensions
+	ModelName     string // registry model name used for this column
 }
 
 // TableSchema tracks embed column info for a single table.
@@ -49,4 +50,17 @@ func (s *SchemaTracker) Remove(tableName string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	delete(s.tables, tableName)
+}
+
+// FindModelByColumn returns the model name for the first table whose embed column
+// matches the given column name. Returns "" if no match is found.
+func (s *SchemaTracker) FindModelByColumn(colName string) string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, t := range s.tables {
+		if t.EmbedColumn != nil && t.EmbedColumn.ColumnName == colName {
+			return t.EmbedColumn.ModelName
+		}
+	}
+	return ""
 }
