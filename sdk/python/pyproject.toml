@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "waldo-db"
+version = "0.1.0"
+description = "Python SDK for Waldo — a vector-native SQL database"
+requires-python = ">=3.9"
+dependencies = [
+    "grpcio>=1.60.0",
+    "protobuf>=4.25.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=7.0",
+    "grpcio-tools>=1.60.0",
+]
+
+[tool.setuptools.packages.find]
+include = ["waldo*"]
+
+[tool.pytest.ini_options]
+markers = [
+    "integration: tests that require a running Waldo server",
+]

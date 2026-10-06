@@ -12,14 +12,14 @@ import (
 // Rewriter intercepts SQL statements and rewrites them to support
 // TEXT EMBED columns and SIMILAR TO 'text' queries.
 type Rewriter struct {
-	embedder embedding.Embedder
+	registry *embedding.Registry
 	schema   *SchemaTracker
 }
 
-// NewRewriter creates a rewriter backed by the given embedder.
-func NewRewriter(embedder embedding.Embedder, schema *SchemaTracker) *Rewriter {
+// NewRewriter creates a rewriter backed by the given model registry.
+func NewRewriter(registry *embedding.Registry, schema *SchemaTracker) *Rewriter {
 	return &Rewriter{
-		embedder: embedder,
+		registry: registry,
 		schema:   schema,
 	}
 }
@@ -70,8 +70,12 @@ func (r *Rewriter) RewriteCreate(sql string) (string, error) {
 	colDefs := sql[openIdx+1 : closeIdx]
 	cols := splitColumns(colDefs)
 
+	// Regex to extract model name from TEXT EMBED(model_name)
+	embedModelRe := regexp.MustCompile(`(?i)TEXT\s+EMBED\((\w+)\)`)
+
 	var embedColName string
 	var embedColIndex int
+	var modelName string
 	var newCols []string
 
 	for i, col := range cols {
@@ -86,6 +90,14 @@ func (r *Rewriter) RewriteCreate(sql string) (string, error) {
 			parts := strings.Fields(trimCol)
 			embedColName = parts[0]
 			embedColIndex = i
+
+			// Check for explicit model name: TEXT EMBED(model_name)
+			if m := embedModelRe.FindStringSubmatch(trimCol); m != nil {
+				modelName = m[1]
+			} else {
+				modelName = r.registry.DefaultName()
+			}
+
 			// Rewrite to just "name TEXT"
 			newCols = append(newCols, embedColName+" TEXT")
 		} else {
@@ -97,7 +109,12 @@ func (r *Rewriter) RewriteCreate(sql string) (string, error) {
 		return sql, nil
 	}
 
-	dims := r.embedder.Dimensions()
+	// Look up dimensions from the registry
+	dims, err := r.registry.DimensionsFor(modelName)
+	if err != nil {
+		return "", fmt.Errorf("model lookup: %w", err)
+	}
+
 	vecColName := "__vec_" + embedColName
 	newCols = append(newCols, vecColName+" VECTOR("+strconv.Itoa(dims)+")")
 
@@ -109,6 +126,7 @@ func (r *Rewriter) RewriteCreate(sql string) (string, error) {
 			VecColumnName: vecColName,
 			ColumnIndex:   embedColIndex,
 			Dims:          dims,
+			ModelName:     modelName,
 		},
 		TotalColumns: len(newCols),
 	})
@@ -173,8 +191,14 @@ func (r *Rewriter) RewriteInsert(sql string) (string, error) {
 		textVal := strings.TrimSpace(values[schema.EmbedColumn.ColumnIndex])
 		text := stripQuotes(textVal)
 
+		// Look up the correct embedder for this table's model
+		emb, err := r.registry.Get(schema.EmbedColumn.ModelName)
+		if err != nil {
+			return "", fmt.Errorf("model lookup: %w", err)
+		}
+
 		// Embed the text
-		vec, err := r.embedder.Embed(text)
+		vec, err := emb.Embed(text)
 		if err != nil {
 			return "", fmt.Errorf("embedding failed: %w", err)
 		}
@@ -209,18 +233,41 @@ func (r *Rewriter) RewriteInsert(sql string) (string, error) {
 // RewriteSelect detects `<col> SIMILAR TO '<text>'` and rewrites it to `SIMILAR([...])`.
 func (r *Rewriter) RewriteSelect(sql string) (string, error) {
 	// Match: <column> SIMILAR TO '<text>'
-	// The column name is optional for matching — we need to find the table first.
 	similarToRe := regexp.MustCompile(`(?i)(\w+)\s+SIMILAR\s+TO\s+'([^']*)'`)
 	match := similarToRe.FindStringSubmatchIndex(sql)
 	if match == nil {
 		return sql, nil
 	}
 
-	// Extract the matched text to embed
+	colName := sql[match[2]:match[3]]
 	text := sql[match[4]:match[5]]
 
-	// Embed the text
-	vec, err := r.embedder.Embed(text)
+	// Try to find the table for this column by extracting FROM clause
+	var modelName string
+	tableRe := regexp.MustCompile(`(?i)FROM\s+(\w+)`)
+	tableMatch := tableRe.FindStringSubmatch(sql)
+	if tableMatch != nil {
+		if schema := r.schema.Get(tableMatch[1]); schema != nil && schema.EmbedColumn != nil {
+			modelName = schema.EmbedColumn.ModelName
+		}
+	}
+
+	// Fall back to scanning all tracked tables for a matching column
+	if modelName == "" {
+		modelName = r.schema.FindModelByColumn(colName)
+	}
+
+	// Fall back to default model
+	if modelName == "" {
+		modelName = r.registry.DefaultName()
+	}
+
+	emb, err := r.registry.Get(modelName)
+	if err != nil {
+		return "", fmt.Errorf("model lookup: %w", err)
+	}
+
+	vec, err := emb.Embed(text)
 	if err != nil {
 		return "", fmt.Errorf("embedding failed: %w", err)
 	}

@@ -8,28 +8,28 @@ import (
 	"net/http"
 )
 
-const (
-	openAIEmbeddingURL = "https://api.openai.com/v1/embeddings"
-	openAIModel        = "text-embedding-3-small"
-	openAIDimensions   = 1536
-)
+const openAIEmbeddingURL = "https://api.openai.com/v1/embeddings"
 
 // OpenAIEmbedder calls the OpenAI embeddings API.
 type OpenAIEmbedder struct {
 	apiKey string
+	model  string
+	dims   int
 	client *http.Client
 }
 
-// NewOpenAIEmbedder creates an embedder using the given API key.
-func NewOpenAIEmbedder(apiKey string) *OpenAIEmbedder {
+// NewOpenAIEmbedder creates an embedder using the given API key, model name, and dimensions.
+func NewOpenAIEmbedder(apiKey, model string, dims int) *OpenAIEmbedder {
 	return &OpenAIEmbedder{
 		apiKey: apiKey,
+		model:  model,
+		dims:   dims,
 		client: &http.Client{},
 	}
 }
 
 func (e *OpenAIEmbedder) Dimensions() int {
-	return openAIDimensions
+	return e.dims
 }
 
 type embeddingRequest struct {
@@ -49,7 +49,7 @@ type embeddingResponse struct {
 func (e *OpenAIEmbedder) Embed(text string) ([]float32, error) {
 	reqBody, err := json.Marshal(embeddingRequest{
 		Input: text,
-		Model: openAIModel,
+		Model: e.model,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("marshal request: %w", err)
