@@ -25,6 +25,8 @@ func main() {
 		runUser(args)
 	case "model":
 		runModel(args)
+	case "import":
+		runImport(args)
 	case "build":
 		runBuild()
 	case "version":
@@ -57,6 +59,7 @@ Commands:
   model remove <name>         Remove a registered model
   model list                  List all registered models
   model default <name>        Set the default embedding model
+  import <file> [flags]       Import CSV/JSON data into a table
   build                       Build the C++ engine (cmake --build build)
   version                     Print version information
 

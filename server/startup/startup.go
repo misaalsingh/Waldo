@@ -14,6 +14,7 @@ import (
 	"github.com/vecdb/vecdb/server/auth"
 	"github.com/vecdb/vecdb/server/embedding"
 	"github.com/vecdb/vecdb/server/engine"
+	"github.com/vecdb/vecdb/server/importer"
 	"github.com/vecdb/vecdb/server/rewriter"
 	"google.golang.org/grpc"
 )
@@ -29,8 +30,14 @@ func (s *vecdbServer) Execute(ctx context.Context, req *proto.QueryRequest) (*pr
 	sql := req.Sql
 
 	// Intercept SHOW MODELS
-	if strings.TrimRight(strings.ToUpper(strings.TrimSpace(sql)), ";") == "SHOW MODELS" {
+	upper := strings.TrimRight(strings.ToUpper(strings.TrimSpace(sql)), ";")
+	if upper == "SHOW MODELS" {
 		return s.handleShowModels()
+	}
+
+	// Intercept COPY INTO
+	if strings.HasPrefix(upper, "COPY INTO") {
+		return s.handleCopyInto(sql)
 	}
 
 	if s.rw != nil {
@@ -98,6 +105,48 @@ func (s *vecdbServer) handleShowModels() (*proto.QueryResponse, error) {
 		b.WriteString(fmt.Sprintf("%s | %s | %s | %d | %s\n", m.Name, m.Provider, m.Model, m.Dimensions, def))
 	}
 	return &proto.QueryResponse{Result: b.String()}, nil
+}
+
+func (s *vecdbServer) handleCopyInto(sql string) (*proto.QueryResponse, error) {
+	cfg, err := importer.ParseCopyInto(sql)
+	if err != nil {
+		return &proto.QueryResponse{
+			Result:  "Error: " + err.Error(),
+			IsError: true,
+		}, nil
+	}
+
+	exec := func(stmt string) (string, bool, error) {
+		// Run through the full Execute path (rewriter + engine + WAL)
+		if s.rw != nil {
+			rewritten, err := s.rw.Rewrite(stmt)
+			if err != nil {
+				return "Error: " + err.Error(), true, nil
+			}
+			stmt = rewritten
+		}
+		result, isError := s.eng.Execute(stmt)
+		if !isError && isMutating(stmt) {
+			if err := s.eng.AppendWAL(stmt); err != nil {
+				fmt.Fprintf(os.Stderr, "WAL write error: %v\n", err)
+			}
+		}
+		return result, isError, nil
+	}
+
+	result, err := importer.Import(cfg, exec)
+	if err != nil {
+		return &proto.QueryResponse{
+			Result:  "Error: " + err.Error(),
+			IsError: true,
+		}, nil
+	}
+
+	msg := fmt.Sprintf("Imported %d rows into '%s'", result.RowsImported, result.TableName)
+	if len(result.Errors) > 0 {
+		msg += fmt.Sprintf(" (%d errors)", len(result.Errors))
+	}
+	return &proto.QueryResponse{Result: msg}, nil
 }
 
 // isMutating returns true if the SQL statement modifies data/schema.
