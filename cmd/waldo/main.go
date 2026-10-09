@@ -19,6 +19,8 @@ func main() {
 		runServer(args)
 	case "cli":
 		runCLI()
+	case "tui":
+		runTUI()
 	case "config":
 		runConfig(args)
 	case "user":
@@ -49,6 +51,7 @@ Usage:
 Commands:
   server start [-d]           Start the VecDB gRPC server (-d for background)
   cli                         Launch the interactive SQL REPL
+  tui                         Launch the terminal UI (interactive explorer)
   config set <key> <value>    Set a configuration value
   config get <key>            Get a configuration value
   config list                 List all configuration values
