@@ -11,6 +11,7 @@ import (
 	"bufio"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"unsafe"
@@ -24,54 +25,59 @@ type Engine struct {
 	handle  C.vecdb_handle
 	walFile *os.File
 	walPath string
+
+	// Snapshot support
+	viewDDLs         map[string]string // view name → original CREATE VIEW SQL
+	mutationCount    int64             // mutations since last snapshot
+	snapshotInterval int64             // auto-snapshot after this many mutations (0 = disabled)
+	dataDir          string            // parent dir for snapshots/ and wal.log
+	maxSnapshots     int               // max snapshots to keep (default 5)
 }
 
 // New creates a new Engine with a fresh Executor.
 func New() *Engine {
 	return &Engine{
-		handle: C.vecdb_new(),
+		handle:       C.vecdb_new(),
+		viewDDLs:     make(map[string]string),
+		maxSnapshots: 5,
 	}
 }
 
-// NewWithWAL creates a new Engine and replays the WAL file if it exists,
-// then opens the WAL in append mode for new writes.
+// NewWithWAL creates a new Engine with snapshot-aware recovery:
+// 1. If a snapshot exists, replay it first
+// 2. Then replay the WAL (which only contains post-snapshot mutations)
+// 3. Open WAL in append mode for new writes
 func NewWithWAL(walPath string) (*Engine, error) {
+	dataDir := filepath.Dir(walPath)
 	e := &Engine{
-		handle:  C.vecdb_new(),
-		walPath: walPath,
+		handle:       C.vecdb_new(),
+		walPath:      walPath,
+		viewDDLs:     make(map[string]string),
+		dataDir:      dataDir,
+		maxSnapshots: 5,
 	}
 
-	// Replay existing WAL
-	if _, err := os.Stat(walPath); err == nil {
-		f, err := os.Open(walPath)
-		if err != nil {
-			return nil, fmt.Errorf("open WAL for replay: %w", err)
-		}
-		count := 0
-		scanner := bufio.NewScanner(f)
-		scanner.Buffer(make([]byte, 1024*1024), 1024*1024)
-		for scanner.Scan() {
-			line := scanner.Text()
-			if line == "" {
-				continue
-			}
-			csql := C.CString(line)
-			cresult := C.vecdb_execute(e.handle, csql)
-			result := C.GoString(cresult)
-			C.vecdb_free_string(cresult)
-			C.free(unsafe.Pointer(csql))
+	snapshotDir := filepath.Join(dataDir, "snapshots")
+	snapshotPath := findLatestSnapshot(snapshotDir)
 
-			if len(result) >= 6 && result[:6] == "Error:" {
-				fmt.Printf("WAL replay warning: %s\n  statement: %s\n", result, line)
-				continue
-			}
-			count++
+	// Replay snapshot if one exists
+	if snapshotPath != "" {
+		count, skipped := e.replayFile(snapshotPath, "snapshot")
+		fmt.Printf("snapshot: replayed %d statement(s)", count)
+		if skipped > 0 {
+			fmt.Printf(", skipped %d corrupt line(s)", skipped)
 		}
-		f.Close()
-		if err := scanner.Err(); err != nil {
-			return nil, fmt.Errorf("reading WAL: %w", err)
+		fmt.Println()
+	}
+
+	// Replay WAL (post-snapshot mutations)
+	if _, err := os.Stat(walPath); err == nil {
+		count, skipped := e.replayFile(walPath, "WAL")
+		fmt.Printf("WAL: replayed %d statement(s)", count)
+		if skipped > 0 {
+			fmt.Printf(", skipped %d corrupt line(s)", skipped)
 		}
-		fmt.Printf("WAL: replayed %d statement(s)\n", count)
+		fmt.Println()
 	}
 
 	// Open WAL in append mode for new writes
@@ -82,6 +88,52 @@ func NewWithWAL(walPath string) (*Engine, error) {
 	e.walFile = f
 
 	return e, nil
+}
+
+// replayFile replays SQL statements from a file (snapshot or WAL).
+// Returns the count of successfully replayed statements and skipped lines.
+func (e *Engine) replayFile(path, label string) (int, int) {
+	f, err := os.Open(path)
+	if err != nil {
+		fmt.Printf("%s: could not open %s: %v\n", label, path, err)
+		return 0, 0
+	}
+	defer f.Close()
+
+	count := 0
+	skipped := 0
+	scanner := bufio.NewScanner(f)
+	scanner.Buffer(make([]byte, 1024*1024), 1024*1024)
+	for scanner.Scan() {
+		line := scanner.Text()
+		if line == "" || strings.HasPrefix(line, "--") {
+			continue // skip empty lines and SQL comments
+		}
+		if !isValidWALLine(line) {
+			skipped++
+			continue
+		}
+
+		csql := C.CString(line)
+		cresult := C.vecdb_execute(e.handle, csql)
+		result := C.GoString(cresult)
+		C.vecdb_free_string(cresult)
+		C.free(unsafe.Pointer(csql))
+
+		if len(result) >= 6 && result[:6] == "Error:" {
+			fmt.Printf("%s replay warning: %s\n  statement: %s\n", label, result, line)
+			skipped++
+			continue
+		}
+
+		// Track view DDLs during replay
+		e.trackViewFromSQL(line)
+		count++
+	}
+	if err := scanner.Err(); err != nil {
+		fmt.Printf("%s: error reading %s: %v\n", label, path, err)
+	}
+	return count, skipped
 }
 
 // AppendWAL writes a SQL statement to the WAL file.
@@ -127,6 +179,94 @@ func (e *Engine) Execute(sql string) (string, bool) {
 	isError := len(result) >= 6 && result[:6] == "Error:"
 	return result, isError
 }
+
+// TrackViewDDL records the DDL for a view (called when CREATE VIEW succeeds).
+func (e *Engine) TrackViewDDL(name, sql string) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.viewDDLs[name] = sql
+}
+
+// RemoveViewDDL removes a tracked view DDL (called when DROP VIEW succeeds).
+func (e *Engine) RemoveViewDDL(name string) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	delete(e.viewDDLs, name)
+}
+
+// SetSnapshotInterval sets the auto-snapshot mutation threshold.
+func (e *Engine) SetSnapshotInterval(n int64) {
+	e.snapshotInterval = n
+}
+
+// IncrementMutations increments the mutation counter and triggers auto-snapshot
+// if the interval threshold is reached. Returns true if a snapshot was triggered.
+func (e *Engine) IncrementMutations() bool {
+	e.mutationCount++
+	if e.snapshotInterval > 0 && e.mutationCount >= e.snapshotInterval && e.dataDir != "" {
+		e.mutationCount = 0
+		snapshotDir := filepath.Join(e.dataDir, "snapshots")
+		info, err := e.GenerateSnapshot(snapshotDir)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "auto-snapshot error: %v\n", err)
+			return false
+		}
+		if err := e.CompactWAL(); err != nil {
+			fmt.Fprintf(os.Stderr, "auto-compact error: %v\n", err)
+		}
+		cleanupSnapshots(snapshotDir, e.maxSnapshots)
+		fmt.Printf("auto-snapshot: %s (%d tables, %d rows)\n", info.Path, info.TableCount, info.RowCount)
+		return true
+	}
+	return false
+}
+
+// SnapshotAndCompact creates a snapshot and compacts the WAL. Used for manual SNAPSHOT command
+// and shutdown snapshots.
+func (e *Engine) SnapshotAndCompact() (SnapshotInfo, error) {
+	if e.dataDir == "" {
+		return SnapshotInfo{}, fmt.Errorf("no data directory configured")
+	}
+	snapshotDir := filepath.Join(e.dataDir, "snapshots")
+	info, err := e.GenerateSnapshot(snapshotDir)
+	if err != nil {
+		return info, err
+	}
+	if err := e.CompactWAL(); err != nil {
+		return info, fmt.Errorf("snapshot succeeded but WAL compaction failed: %w", err)
+	}
+	cleanupSnapshots(snapshotDir, e.maxSnapshots)
+	e.mutationCount = 0
+	return info, nil
+}
+
+// trackViewFromSQL extracts view name from CREATE/DROP VIEW statements during replay.
+func (e *Engine) trackViewFromSQL(sql string) {
+	upper := strings.ToUpper(strings.TrimSpace(sql))
+	if strings.HasPrefix(upper, "CREATE VIEW") {
+		// Extract view name: CREATE VIEW <name> AS ...
+		trimmed := strings.TrimSpace(sql)
+		parts := strings.Fields(trimmed)
+		if len(parts) >= 3 {
+			name := parts[2]
+			e.viewDDLs[name] = strings.TrimRight(trimmed, ";") + ";"
+		}
+	} else if strings.HasPrefix(upper, "DROP VIEW") {
+		parts := strings.Fields(strings.TrimSpace(sql))
+		if len(parts) >= 3 {
+			name := strings.TrimRight(parts[2], ";")
+			delete(e.viewDDLs, name)
+		}
+	}
+}
+
+// cString, freeString, cExecute, freeResult, goString wrap C calls for use
+// from other files in this package (only engine.go has import "C").
+func cString(s string) *C.char     { return C.CString(s) }
+func freeString(p *C.char)         { C.free(unsafe.Pointer(p)) }
+func cExecute(h C.vecdb_handle, s *C.char) *C.char { return C.vecdb_execute(h, s) }
+func freeResult(p *C.char)         { C.vecdb_free_string(p) }
+func goString(p *C.char) string    { return C.GoString(p) }
 
 // Close syncs/closes the WAL file and destroys the underlying Executor.
 func (e *Engine) Close() {

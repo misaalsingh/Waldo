@@ -3,6 +3,7 @@ package main
 import (
 	"log"
 	"os"
+	"strconv"
 
 	"github.com/vecdb/vecdb/server/auth"
 	"github.com/vecdb/vecdb/server/startup"
@@ -26,11 +27,19 @@ func main() {
 
 	modelsPath := os.Getenv("WALDO_MODELS_PATH")
 
+	var snapshotInterval int64
+	if si := os.Getenv("WALDO_SNAPSHOT_INTERVAL"); si != "" {
+		if n, err := strconv.ParseInt(si, 10, 64); err == nil {
+			snapshotInterval = n
+		}
+	}
+
 	cfg := startup.Config{
-		Port:       port,
-		APIKey:     apiKey,
-		DataDir:    dataDir,
-		ModelsPath: modelsPath,
+		Port:             port,
+		APIKey:           apiKey,
+		DataDir:          dataDir,
+		ModelsPath:       modelsPath,
+		SnapshotInterval: snapshotInterval,
 	}
 
 	// If launched by waldo, a user store path is provided

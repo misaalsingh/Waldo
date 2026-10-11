@@ -35,6 +35,11 @@ func (s *vecdbServer) Execute(ctx context.Context, req *proto.QueryRequest) (*pr
 		return s.handleShowModels()
 	}
 
+	// Intercept SNAPSHOT
+	if upper == "SNAPSHOT" {
+		return s.handleSnapshot()
+	}
+
 	// Intercept COPY INTO
 	if strings.HasPrefix(upper, "COPY INTO") {
 		return s.handleCopyInto(sql)
@@ -67,17 +72,55 @@ func (s *vecdbServer) Execute(ctx context.Context, req *proto.QueryRequest) (*pr
 
 	result, isError := s.eng.Execute(sql)
 
-	// Log successful mutations to WAL
+	// Log successful mutations to WAL and track view DDLs
 	if !isError && isMutating(sql) {
 		if err := s.eng.AppendWAL(sql); err != nil {
 			fmt.Fprintf(os.Stderr, "WAL write error: %v\n", err)
 		}
+
+		// Track CREATE/DROP VIEW
+		s.trackView(sql)
+
+		// Increment mutation counter (may trigger auto-snapshot)
+		s.eng.IncrementMutations()
 	}
 
 	return &proto.QueryResponse{
 		Result:  result,
 		IsError: isError,
 	}, nil
+}
+
+func (s *vecdbServer) handleSnapshot() (*proto.QueryResponse, error) {
+	info, err := s.eng.SnapshotAndCompact()
+	if err != nil {
+		return &proto.QueryResponse{
+			Result:  "Error: " + err.Error(),
+			IsError: true,
+		}, nil
+	}
+	msg := fmt.Sprintf("Snapshot created: %s (%d tables, %d rows)", info.Path, info.TableCount, info.RowCount)
+	return &proto.QueryResponse{Result: msg}, nil
+}
+
+// trackView updates the engine's view DDL tracking based on successful SQL.
+func (s *vecdbServer) trackView(sql string) {
+	trimmed := strings.TrimSpace(sql)
+	upper := strings.ToUpper(trimmed)
+	if strings.HasPrefix(upper, "CREATE VIEW") {
+		// Extract view name (3rd token)
+		parts := strings.Fields(trimmed)
+		if len(parts) >= 3 {
+			name := parts[2]
+			s.eng.TrackViewDDL(name, strings.TrimRight(trimmed, ";")+";")
+		}
+	} else if strings.HasPrefix(upper, "DROP VIEW") {
+		parts := strings.Fields(trimmed)
+		if len(parts) >= 3 {
+			name := strings.TrimRight(parts[2], ";")
+			s.eng.RemoveViewDDL(name)
+		}
+	}
 }
 
 func (s *vecdbServer) handleShowModels() (*proto.QueryResponse, error) {
@@ -163,11 +206,12 @@ func isMutating(sql string) bool {
 
 // Config holds configuration for starting the VecDB server.
 type Config struct {
-	Port       string
-	APIKey     string
-	UserStore  *auth.UserStore
-	DataDir    string
-	ModelsPath string
+	Port             string
+	APIKey           string
+	UserStore        *auth.UserStore
+	DataDir          string
+	ModelsPath       string
+	SnapshotInterval int64 // auto-snapshot after N mutations (0 = disabled, default 1000)
 }
 
 // StartServer starts the gRPC server with the given configuration.
@@ -193,6 +237,15 @@ func StartServer(cfg Config) error {
 		eng, walErr = engine.NewWithWAL(walPath)
 		if walErr != nil {
 			return fmt.Errorf("init WAL: %w", walErr)
+		}
+		// Configure auto-snapshot interval
+		interval := cfg.SnapshotInterval
+		if interval == 0 {
+			interval = 1000 // default
+		}
+		if interval > 0 {
+			eng.SetSnapshotInterval(interval)
+			fmt.Printf("snapshot: auto every %d mutations\n", interval)
 		}
 	} else {
 		eng = engine.New()
@@ -250,6 +303,15 @@ func StartServer(cfg Config) error {
 		signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
 		<-sigCh
 		fmt.Println("\nshutting down...")
+		// Create shutdown snapshot before stopping
+		if cfg.DataDir != "" {
+			info, err := eng.SnapshotAndCompact()
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "shutdown snapshot error: %v\n", err)
+			} else {
+				fmt.Printf("shutdown snapshot: %s (%d tables, %d rows)\n", info.Path, info.TableCount, info.RowCount)
+			}
+		}
 		srv.GracefulStop()
 	}()
 
