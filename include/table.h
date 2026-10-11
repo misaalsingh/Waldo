@@ -14,6 +14,7 @@
 #include "bitmapFilter.h"
 #include "euclidDistance.h"
 #include "parser.h"
+#include "btree_index.h"
 
 // Row type: column_name → optional value (nullopt = NULL)
 using Row = std::unordered_map<std::string, std::optional<std::string>>;
@@ -255,6 +256,9 @@ class Table {
         std::unordered_map<std::string, std::unordered_set<std::string>> unique_values; // col → values
         std::unordered_map<std::string, int> auto_increment_counters; // col → next value
 
+        // B-tree indexes: index_name → BTreeIndex
+        std::unordered_map<std::string, BTreeIndex> indexes;
+
         // Find the primary key column index (-1 if none)
         int pk_column_index() const {
             for (size_t i = 0; i < schema.size(); i++) {
@@ -475,6 +479,14 @@ class Table {
 
             rows.push_back(row);
             row_alive.push_back(true);
+
+            // Maintain B-tree indexes
+            for (auto& [idx_name, idx] : indexes) {
+                auto col_it = row.find(idx.get_column());
+                if (col_it != row.end() && col_it->second.has_value()) {
+                    idx.insert(rows.size() - 1, col_it->second.value());
+                }
+            }
         }
 
         // Convenience overload that takes plain strings (backward compatibility)
@@ -630,6 +642,13 @@ class Table {
                             }
                         }
                     }
+                    // Remove from B-tree indexes
+                    for (auto& [idx_name, idx] : indexes) {
+                        auto col_it = rows[i].find(idx.get_column());
+                        if (col_it != rows[i].end() && col_it->second.has_value()) {
+                            idx.remove(i, col_it->second.value());
+                        }
+                    }
                     row_alive[i] = false;
                     deleted++;
                 }
@@ -646,6 +665,20 @@ class Table {
 
                 if (!where_expr.has_value() || evaluate_where(rows[i], where_expr.value())) {
                     for (const auto& sc : set_clauses) {
+                        // Update B-tree indexes for affected columns
+                        for (auto& [idx_name, idx] : indexes) {
+                            if (idx.get_column() == sc.column) {
+                                // Remove old value
+                                auto old_it = rows[i].find(sc.column);
+                                if (old_it != rows[i].end() && old_it->second.has_value()) {
+                                    idx.remove(i, old_it->second.value());
+                                }
+                                // Insert new value
+                                if (sc.value != "__NULL__") {
+                                    idx.insert(i, sc.value);
+                                }
+                            }
+                        }
                         if (sc.value == "__NULL__") {
                             rows[i][sc.column] = std::nullopt;
                         } else {
@@ -688,6 +721,14 @@ class Table {
             }
             // Remove from unique tracking
             unique_values.erase(col_name);
+            // Drop any indexes on this column
+            for (auto it = indexes.begin(); it != indexes.end(); ) {
+                if (it->second.get_column() == col_name) {
+                    it = indexes.erase(it);
+                } else {
+                    ++it;
+                }
+            }
         }
 
         // Check if a value exists in a column (for FK validation)
@@ -712,6 +753,98 @@ class Table {
                 }
             }
             return false;
+        }
+
+        // --- B-tree index management ---
+
+        void create_index(const std::string& name, const std::string& col, const std::string& col_type) {
+            if (indexes.count(name)) {
+                throw std::runtime_error("index '" + name + "' already exists on table '" + this->name + "'");
+            }
+            // Verify column exists
+            bool found = false;
+            for (const auto& c : schema) {
+                if (c.name == col) { found = true; break; }
+            }
+            if (!found) {
+                throw std::runtime_error("column '" + col + "' does not exist in table '" + this->name + "'");
+            }
+
+            BTreeIndex idx(name, col, col_type);
+            // Populate from existing rows
+            for (size_t i = 0; i < rows.size(); i++) {
+                if (!row_alive[i]) continue;
+                auto it = rows[i].find(col);
+                if (it != rows[i].end() && it->second.has_value()) {
+                    idx.insert(i, it->second.value());
+                }
+            }
+            indexes.emplace(name, std::move(idx));
+        }
+
+        void drop_index(const std::string& name) {
+            auto it = indexes.find(name);
+            if (it == indexes.end()) {
+                throw std::runtime_error("index '" + name + "' does not exist on table '" + this->name + "'");
+            }
+            indexes.erase(it);
+        }
+
+        const std::unordered_map<std::string, BTreeIndex>& get_indexes() const {
+            return indexes;
+        }
+
+        BTreeIndex* find_index_for_column(const std::string& col) {
+            for (auto& [name, idx] : indexes) {
+                if (idx.get_column() == col) return &idx;
+            }
+            return nullptr;
+        }
+
+        // Select rows by candidate row IDs (from index lookup) with optional WHERE filtering
+        std::vector<Row> select_rows_with_candidates(
+            const std::vector<std::string>& columns,
+            const std::optional<WhereExpr>& where_expr,
+            const std::vector<size_t>& candidates,
+            int limit
+        ) {
+            std::vector<Row> results;
+
+            for (size_t id : candidates) {
+                if (id >= rows.size() || !row_alive[id]) continue;
+
+                Row row = rows[id];
+                row["_id"] = std::to_string(id);
+
+                if (where_expr.has_value() && !evaluate_where(row, where_expr.value())) {
+                    continue;
+                }
+
+                if (columns.size() == 1 && columns[0] == "*") {
+                    results.push_back(row);
+                } else {
+                    Row filtered_row;
+                    for (const auto& col : columns) {
+                        auto it = row.find(col);
+                        if (it != row.end()) filtered_row[col] = it->second;
+                    }
+                    results.push_back(filtered_row);
+                }
+
+                if (limit > 0 && (int)results.size() >= limit) break;
+            }
+
+            return results;
+        }
+
+        // Get a row by its internal ID (for index-ordered iteration)
+        const Row* get_row(size_t id) const {
+            if (id < rows.size() && row_alive[id]) return &rows[id];
+            return nullptr;
+        }
+
+        bool is_row_alive(size_t id) const {
+            return id < rows.size() && row_alive[id];
         }
 };
 
