@@ -119,6 +119,7 @@ func runCLI() {
 		"DEFAULT", "UNIQUE", "CHECK", "INT", "TEXT", "FLOAT", "BOOLEAN",
 		"VECTOR", "SIMILAR", "COUNT", "SUM", "AVG", "MIN", "MAX",
 		"CASE", "WHEN", "THEN", "ELSE", "END", "TRUE", "FALSE",
+		"BEGIN", "COMMIT", "ROLLBACK", "TRANSACTION",
 	}
 	line.SetCompleter(func(input string) []string {
 		var completions []string

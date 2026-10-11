@@ -69,7 +69,9 @@ class Lexer {
                 // Phase 17 additions
                 "VIEW",
                 // Phase 24 additions
-                "INDEX", "INDEXES"
+                "INDEX", "INDEXES",
+                // Phase 26 additions
+                "BEGIN", "COMMIT", "ROLLBACK", "TRANSACTION"
             };
             return kw;
         }

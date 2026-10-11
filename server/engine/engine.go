@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 	"unsafe"
 )
 
@@ -32,6 +33,11 @@ type Engine struct {
 	snapshotInterval int64             // auto-snapshot after this many mutations (0 = disabled)
 	dataDir          string            // parent dir for snapshots/ and wal.log
 	maxSnapshots     int               // max snapshots to keep (default 5)
+
+	// Transaction support (Phase 26)
+	txnActive bool
+	txnWALBuf []string
+	txnTimer  *time.Timer
 }
 
 // New creates a new Engine with a fresh Executor.
@@ -156,17 +162,23 @@ func isReadOnly(sql string) bool {
 		strings.HasPrefix(upper, "DESCRIBE")
 }
 
-// Execute runs a SQL statement and returns the result string.
-// Returns the result and whether it was an error.
-func (e *Engine) Execute(sql string) (string, bool) {
-	if isReadOnly(sql) {
-		e.mu.RLock()
-		defer e.mu.RUnlock()
-	} else {
-		e.mu.Lock()
-		defer e.mu.Unlock()
+// isTransactionCmd checks if the SQL is a transaction control statement.
+func isTransactionCmd(sql string) string {
+	upper := strings.ToUpper(strings.TrimRight(strings.TrimSpace(sql), ";"))
+	if upper == "BEGIN" || upper == "BEGIN TRANSACTION" {
+		return "BEGIN"
 	}
+	if upper == "COMMIT" {
+		return "COMMIT"
+	}
+	if upper == "ROLLBACK" {
+		return "ROLLBACK"
+	}
+	return ""
+}
 
+// executeRaw calls into the C++ executor without any locking.
+func (e *Engine) executeRaw(sql string) (string, bool) {
 	csql := C.CString(sql)
 	defer C.free(unsafe.Pointer(csql))
 
@@ -174,10 +186,128 @@ func (e *Engine) Execute(sql string) (string, bool) {
 	defer C.vecdb_free_string(cresult)
 
 	result := C.GoString(cresult)
-
-	// The Executor returns error messages starting with "Error:"
 	isError := len(result) >= 6 && result[:6] == "Error:"
 	return result, isError
+}
+
+// Execute runs a SQL statement and returns the result string.
+// Returns the result and whether it was an error.
+func (e *Engine) Execute(sql string) (string, bool) {
+	txnCmd := isTransactionCmd(sql)
+
+	switch txnCmd {
+	case "BEGIN":
+		// Acquire exclusive write lock and hold it for the duration of the txn
+		e.mu.Lock()
+		// Do NOT defer unlock — it stays held until COMMIT/ROLLBACK
+
+		result, isError := e.executeRaw(sql)
+		if isError {
+			e.mu.Unlock()
+			return result, isError
+		}
+
+		e.txnActive = true
+		e.txnWALBuf = nil
+
+		// Start 30s timeout timer for implicit rollback
+		e.txnTimer = time.AfterFunc(30*time.Second, func() {
+			e.implicitRollback()
+		})
+
+		return result, isError
+
+	case "COMMIT":
+		if !e.txnActive {
+			return e.executeRaw(sql)
+		}
+
+		result, isError := e.executeRaw(sql)
+		if isError {
+			return result, isError
+		}
+
+		// Flush buffered WAL entries
+		for _, walSQL := range e.txnWALBuf {
+			if err := e.AppendWAL(walSQL); err != nil {
+				fmt.Fprintf(os.Stderr, "WAL write error during COMMIT: %v\n", err)
+			}
+		}
+
+		// Stop timer, clean up txn state, release lock
+		if e.txnTimer != nil {
+			e.txnTimer.Stop()
+			e.txnTimer = nil
+		}
+		e.txnWALBuf = nil
+		e.txnActive = false
+		e.mu.Unlock()
+
+		return result, isError
+
+	case "ROLLBACK":
+		if !e.txnActive {
+			return e.executeRaw(sql)
+		}
+
+		result, isError := e.executeRaw(sql)
+
+		// Discard WAL buffer, stop timer, release lock
+		if e.txnTimer != nil {
+			e.txnTimer.Stop()
+			e.txnTimer = nil
+		}
+		e.txnWALBuf = nil
+		e.txnActive = false
+		e.mu.Unlock()
+
+		return result, isError
+
+	default:
+		// Normal statement
+		if e.txnActive {
+			// Lock already held — execute directly, reset timer
+			if e.txnTimer != nil {
+				e.txnTimer.Reset(30 * time.Second)
+			}
+			return e.executeRaw(sql)
+		}
+
+		// Non-transactional: use existing read/write lock pattern
+		if isReadOnly(sql) {
+			e.mu.RLock()
+			defer e.mu.RUnlock()
+		} else {
+			e.mu.Lock()
+			defer e.mu.Unlock()
+		}
+
+		return e.executeRaw(sql)
+	}
+}
+
+// IsInTransaction returns whether a transaction is currently active.
+func (e *Engine) IsInTransaction() bool {
+	return e.txnActive
+}
+
+// BufferWAL adds a SQL statement to the transaction WAL buffer.
+func (e *Engine) BufferWAL(sql string) {
+	e.txnWALBuf = append(e.txnWALBuf, sql)
+}
+
+// implicitRollback is called by the timeout timer to auto-rollback an abandoned txn.
+func (e *Engine) implicitRollback() {
+	if !e.txnActive {
+		return
+	}
+	fmt.Fprintf(os.Stderr, "transaction timeout: implicit ROLLBACK\n")
+
+	e.executeRaw("ROLLBACK")
+	e.txnWALBuf = nil
+	e.txnActive = false
+	e.txnTimer = nil
+	e.mu.Unlock()
 }
 
 // TrackViewDDL records the DDL for a view (called when CREATE VIEW succeeds).
@@ -270,6 +400,11 @@ func goString(p *C.char) string    { return C.GoString(p) }
 
 // Close syncs/closes the WAL file and destroys the underlying Executor.
 func (e *Engine) Close() {
+	// If a transaction is active, rollback before closing
+	if e.txnActive {
+		e.implicitRollback()
+	}
+
 	e.mu.Lock()
 	defer e.mu.Unlock()
 

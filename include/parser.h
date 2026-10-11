@@ -270,6 +270,11 @@ struct ShowIndexesStatement {
     std::string table_name;
 };
 
+// Transaction statements
+struct BeginStatement {};
+struct CommitStatement {};
+struct RollbackStatement {};
+
 class Parser {
     private:
         std::vector<Token> tokens;
@@ -1280,6 +1285,25 @@ class Parser {
             return stmt;
         }
 
+        BeginStatement parse_begin() {
+            expect(TokenType::KEYWORD, "BEGIN");
+            // Optional TRANSACTION keyword
+            if (current_token().type == TokenType::KEYWORD && current_token().value == "TRANSACTION") {
+                advance();
+            }
+            return {};
+        }
+
+        CommitStatement parse_commit() {
+            expect(TokenType::KEYWORD, "COMMIT");
+            return {};
+        }
+
+        RollbackStatement parse_rollback() {
+            expect(TokenType::KEYWORD, "ROLLBACK");
+            return {};
+        }
+
         // Check if a keyword is a built-in function (not an aggregate)
         static bool is_builtin_function(const std::string& name) {
             static const std::unordered_set<std::string> funcs = {
@@ -1389,6 +1413,9 @@ class Parser {
         CreateIndexStatement create_index() { return parse_create_index(); }
         DropIndexStatement drop_index() { return parse_drop_index(); }
         ShowIndexesStatement show_indexes() { return parse_show_indexes(); }
+        BeginStatement begin() { return parse_begin(); }
+        CommitStatement commit() { return parse_commit(); }
+        RollbackStatement rollback() { return parse_rollback(); }
         // Peek at the token after the current one (for CREATE VIEW vs CREATE TABLE dispatch)
         std::string peek_next_keyword() {
             if (pos + 1 < tokens.size() && tokens[pos + 1].type == TokenType::KEYWORD) {
