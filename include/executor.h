@@ -1220,6 +1220,48 @@ class Executor {
                 return "Error: table '" + stmt.table_name + "' does not exist";
             }
 
+            // FK RESTRICT: check if any other table has a FK referencing this table
+            const auto& del_schema = it->second.get_schema();
+
+            // Find which columns of this table are referenced by FKs in other tables
+            struct FKRef {
+                std::string child_table;
+                std::string child_column;
+                std::string parent_column;
+            };
+            std::vector<FKRef> fk_refs;
+            for (const auto& [tname, tbl] : tables) {
+                if (tname == stmt.table_name) continue;
+                for (const auto& col : tbl.get_schema()) {
+                    if (col.is_foreign_key && col.ref_table == stmt.table_name) {
+                        fk_refs.push_back({tname, col.name, col.ref_column});
+                    }
+                }
+            }
+
+            // If there are FK references, pre-scan to validate before deleting
+            if (!fk_refs.empty()) {
+                // Get rows that would be deleted
+                std::vector<float> no_vec;
+                auto candidate_rows = it->second.select_rows({"*"}, stmt.where_expr, no_vec, false, -1);
+
+                for (const auto& row : candidate_rows) {
+                    for (const auto& fk : fk_refs) {
+                        auto val_it = row.find(fk.parent_column);
+                        if (val_it != row.end() && val_it->second.has_value()) {
+                            auto child_it = tables.find(fk.child_table);
+                            if (child_it != tables.end() &&
+                                child_it->second.has_reference_to(fk.child_column, val_it->second.value())) {
+                                return "Error: cannot delete from '" + stmt.table_name +
+                                       "' — foreign key constraint from '" + fk.child_table +
+                                       "(" + fk.child_column + ")' references value '" +
+                                       val_it->second.value() + "'";
+                            }
+                        }
+                    }
+                }
+            }
+
             int deleted = it->second.delete_rows(stmt.where_expr);
             return "Deleted " + std::to_string(deleted) + " row(s) from '" + stmt.table_name + "'";
         }
@@ -1228,6 +1270,70 @@ class Executor {
             auto it = tables.find(stmt.table_name);
             if (it == tables.end()) {
                 return "Error: table '" + stmt.table_name + "' does not exist";
+            }
+
+            const auto& upd_schema = it->second.get_schema();
+
+            // FK RESTRICT (parent side): if updating a column that is referenced by
+            // another table's FK, check that no child row references the OLD value
+            struct FKRef {
+                std::string child_table;
+                std::string child_column;
+                std::string parent_column;
+            };
+            std::vector<FKRef> fk_refs;
+            for (const auto& [tname, tbl] : tables) {
+                if (tname == stmt.table_name) continue;
+                for (const auto& col : tbl.get_schema()) {
+                    if (col.is_foreign_key && col.ref_table == stmt.table_name) {
+                        fk_refs.push_back({tname, col.name, col.ref_column});
+                    }
+                }
+            }
+
+            // Check which SET clauses touch parent-referenced columns
+            for (const auto& sc : stmt.set_clauses) {
+                for (const auto& fk : fk_refs) {
+                    if (sc.column == fk.parent_column) {
+                        // Get rows that match the WHERE (these are the rows being updated)
+                        std::vector<float> no_vec;
+                        auto candidate_rows = it->second.select_rows({"*"}, stmt.where_expr, no_vec, false, -1);
+                        for (const auto& row : candidate_rows) {
+                            auto val_it = row.find(fk.parent_column);
+                            if (val_it != row.end() && val_it->second.has_value()) {
+                                // Only check if the value is actually changing
+                                if (val_it->second.value() != sc.value) {
+                                    auto child_it = tables.find(fk.child_table);
+                                    if (child_it != tables.end() &&
+                                        child_it->second.has_reference_to(fk.child_column, val_it->second.value())) {
+                                        return "Error: cannot update '" + stmt.table_name +
+                                               "' — foreign key constraint from '" + fk.child_table +
+                                               "(" + fk.child_column + ")' references value '" +
+                                               val_it->second.value() + "'";
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // FK validation (child side): if updating a FK column, verify the new
+            // value exists in the referenced parent table
+            for (const auto& sc : stmt.set_clauses) {
+                if (sc.value == "__NULL__") continue;
+                for (const auto& col : upd_schema) {
+                    if (col.name == sc.column && col.is_foreign_key) {
+                        auto ref_it = tables.find(col.ref_table);
+                        if (ref_it == tables.end()) {
+                            return "Error: referenced table '" + col.ref_table + "' does not exist";
+                        }
+                        if (!ref_it->second.has_value_in_column(col.ref_column, sc.value)) {
+                            return "Error: foreign key violation — value '" + sc.value +
+                                   "' does not exist in " + col.ref_table + "(" + col.ref_column + ")";
+                        }
+                    }
+                }
             }
 
             int updated = it->second.update_rows(stmt.set_clauses, stmt.where_expr);

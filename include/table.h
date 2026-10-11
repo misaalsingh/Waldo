@@ -664,21 +664,135 @@ class Table {
                 if (!row_alive[i]) continue;
 
                 if (!where_expr.has_value() || evaluate_where(rows[i], where_expr.value())) {
+                    // --- Validate all constraints BEFORE writing any values ---
                     for (const auto& sc : set_clauses) {
-                        // Update B-tree indexes for affected columns
-                        for (auto& [idx_name, idx] : indexes) {
-                            if (idx.get_column() == sc.column) {
-                                // Remove old value
-                                auto old_it = rows[i].find(sc.column);
-                                if (old_it != rows[i].end() && old_it->second.has_value()) {
-                                    idx.remove(i, old_it->second.value());
+                        // Find column definition
+                        const ColumnDef* col_def = nullptr;
+                        for (const auto& cd : schema) {
+                            if (cd.name == sc.column) { col_def = &cd; break; }
+                        }
+                        if (!col_def) continue;
+
+                        // NOT NULL check
+                        if (sc.value == "__NULL__") {
+                            if (col_def->not_null || col_def->primary_key) {
+                                throw std::runtime_error("Error: column '" + sc.column + "' cannot be NULL");
+                            }
+                        } else {
+                            // Type validation
+                            if (col_def->type == "INT") {
+                                try { std::stoi(sc.value); }
+                                catch (...) { throw std::runtime_error("Error: invalid INT value '" + sc.value + "' for column '" + col_def->name + "'"); }
+                            } else if (col_def->type == "FLOAT") {
+                                try { std::stof(sc.value); }
+                                catch (...) { throw std::runtime_error("Error: invalid FLOAT value '" + sc.value + "' for column '" + col_def->name + "'"); }
+                            } else if (col_def->type == "BOOLEAN") {
+                                std::string upper = sc.value;
+                                for (char& c : upper) c = std::toupper(c);
+                                if (upper != "TRUE" && upper != "FALSE" && upper != "1" && upper != "0") {
+                                    throw std::runtime_error("Error: invalid BOOLEAN value '" + sc.value + "' for column '" + col_def->name + "'");
                                 }
-                                // Insert new value
-                                if (sc.value != "__NULL__") {
-                                    idx.insert(i, sc.value);
+                            } else if (col_def->type == "DATE") {
+                                if (sc.value.size() != 10 || sc.value[4] != '-' || sc.value[7] != '-') {
+                                    throw std::runtime_error("Error: invalid DATE value '" + sc.value + "' for column '" + col_def->name + "' (expected YYYY-MM-DD)");
+                                }
+                            } else if (col_def->type == "TIMESTAMP") {
+                                if (sc.value.size() != 19 || sc.value[4] != '-' || sc.value[7] != '-' || sc.value[10] != ' ' || sc.value[13] != ':' || sc.value[16] != ':') {
+                                    throw std::runtime_error("Error: invalid TIMESTAMP value '" + sc.value + "' for column '" + col_def->name + "' (expected YYYY-MM-DD HH:MM:SS)");
+                                }
+                            } else if (col_def->type == "VARCHAR") {
+                                if (col_def->varchar_max_len > 0 && (int)sc.value.size() > col_def->varchar_max_len) {
+                                    throw std::runtime_error("Error: value exceeds VARCHAR(" + std::to_string(col_def->varchar_max_len) + ") limit for column '" + col_def->name + "'");
+                                }
+                            }
+
+                            // PRIMARY KEY uniqueness check
+                            if (col_def->primary_key) {
+                                // Get old value for this row
+                                auto old_it = rows[i].find(sc.column);
+                                std::string old_val = (old_it != rows[i].end() && old_it->second.has_value()) ? old_it->second.value() : "";
+                                // Only check if the value is actually changing
+                                if (sc.value != old_val && pk_values.count(sc.value)) {
+                                    throw std::runtime_error("Error: duplicate primary key value '" + sc.value + "'");
+                                }
+                            }
+
+                            // UNIQUE constraint check
+                            if (col_def->unique) {
+                                auto old_it = rows[i].find(sc.column);
+                                std::string old_val = (old_it != rows[i].end() && old_it->second.has_value()) ? old_it->second.value() : "";
+                                if (sc.value != old_val && unique_values[col_def->name].count(sc.value)) {
+                                    throw std::runtime_error("Error: duplicate value '" + sc.value + "' violates UNIQUE constraint on column '" + col_def->name + "'");
                                 }
                             }
                         }
+                    }
+
+                    // --- CHECK constraint validation (build a preview row) ---
+                    Row preview_row = rows[i];
+                    for (const auto& sc : set_clauses) {
+                        if (sc.value == "__NULL__") {
+                            preview_row[sc.column] = std::nullopt;
+                        } else {
+                            preview_row[sc.column] = sc.value;
+                        }
+                    }
+                    for (const auto& cd : schema) {
+                        if (cd.check_expr.empty()) continue;
+                        auto val_it = preview_row.find(cd.name);
+                        if (!val_it->second.has_value()) continue; // NULL passes CHECK
+
+                        std::string check = cd.check_expr;
+                        while (!check.empty() && std::isspace(check.back())) check.pop_back();
+
+                        std::istringstream iss(check);
+                        std::string check_col, check_op, check_val;
+                        iss >> check_col >> check_op >> check_val;
+
+                        if (!check_col.empty() && !check_op.empty() && !check_val.empty()) {
+                            WhereCondition wc;
+                            wc.column = check_col;
+                            wc.op = check_op;
+                            wc.value = check_val;
+                            if (!evaluate_condition(preview_row, wc)) {
+                                throw std::runtime_error("Error: CHECK constraint failed for column '" + cd.name + "'");
+                            }
+                        }
+                    }
+
+                    // --- All validations passed — now apply changes ---
+                    for (const auto& sc : set_clauses) {
+                        const ColumnDef* col_def = nullptr;
+                        for (const auto& cd : schema) {
+                            if (cd.name == sc.column) { col_def = &cd; break; }
+                        }
+
+                        // Get old value before updating
+                        auto old_it = rows[i].find(sc.column);
+                        std::string old_val = (old_it != rows[i].end() && old_it->second.has_value()) ? old_it->second.value() : "";
+                        bool had_old_value = (old_it != rows[i].end() && old_it->second.has_value());
+
+                        // Update PK tracking
+                        if (col_def && col_def->primary_key) {
+                            if (had_old_value) pk_values.erase(old_val);
+                            if (sc.value != "__NULL__") pk_values.insert(sc.value);
+                        }
+
+                        // Update UNIQUE tracking
+                        if (col_def && col_def->unique) {
+                            if (had_old_value) unique_values[col_def->name].erase(old_val);
+                            if (sc.value != "__NULL__") unique_values[col_def->name].insert(sc.value);
+                        }
+
+                        // Update B-tree indexes
+                        for (auto& [idx_name, idx] : indexes) {
+                            if (idx.get_column() == sc.column) {
+                                if (had_old_value) idx.remove(i, old_val);
+                                if (sc.value != "__NULL__") idx.insert(i, sc.value);
+                            }
+                        }
+
+                        // Write the value
                         if (sc.value == "__NULL__") {
                             rows[i][sc.column] = std::nullopt;
                         } else {
