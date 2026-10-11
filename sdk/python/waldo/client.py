@@ -17,8 +17,13 @@ class WaldoClient:
             result = client.execute("SELECT * FROM users")
     """
 
-    def __init__(self, addr="localhost:50051", *, username=None, password=None):
-        self._channel = grpc.insecure_channel(addr)
+    def __init__(self, addr="localhost:50051", *, username=None, password=None, tls_cert=None):
+        if tls_cert:
+            with open(tls_cert, 'rb') as f:
+                creds = grpc.ssl_channel_credentials(root_certificates=f.read())
+            self._channel = grpc.secure_channel(addr, creds)
+        else:
+            self._channel = grpc.insecure_channel(addr)
         self._stub = vecdb_pb2_grpc.VecDBStub(self._channel)
         self._metadata = ()
         if username and password:

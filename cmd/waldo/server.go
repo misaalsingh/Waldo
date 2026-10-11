@@ -109,6 +109,14 @@ func runServerForeground() {
 	// Pass models registry path
 	cmd.Env = append(cmd.Env, "WALDO_MODELS_PATH="+modelsPath())
 
+	// Pass TLS config
+	if tlsCert := GetConfigValue("tls-cert"); tlsCert != "" {
+		cmd.Env = append(cmd.Env, "VECDB_TLS_CERT="+tlsCert)
+	}
+	if tlsKey := GetConfigValue("tls-key"); tlsKey != "" {
+		cmd.Env = append(cmd.Env, "VECDB_TLS_KEY="+tlsKey)
+	}
+
 	if err := cmd.Run(); err != nil {
 		fmt.Fprintf(os.Stderr, "Server exited: %v\n", err)
 		os.Exit(1)

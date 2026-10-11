@@ -154,6 +154,78 @@ class Executor {
             return v.has_value() ? v.value() : "NULL";
         }
 
+        // Helper: check if a table name refers to an INFORMATION_SCHEMA virtual table
+        bool is_information_schema(const std::string& name) const {
+            std::string upper = name;
+            std::transform(upper.begin(), upper.end(), upper.begin(), ::toupper);
+            return upper == "INFORMATION_SCHEMA.TABLES" || upper == "INFORMATION_SCHEMA.COLUMNS";
+        }
+
+        // Helper: generate virtual rows for INFORMATION_SCHEMA tables
+        std::vector<Row> generate_information_schema_rows(const std::string& name) const {
+            std::string upper = name;
+            std::transform(upper.begin(), upper.end(), upper.begin(), ::toupper);
+
+            std::vector<Row> rows;
+
+            if (upper == "INFORMATION_SCHEMA.TABLES") {
+                // One row per real table
+                for (const auto& [tbl_name, tbl] : tables) {
+                    Row row;
+                    row["TABLE_CATALOG"] = "waldo";
+                    row["TABLE_SCHEMA"] = "public";
+                    row["TABLE_NAME"] = tbl_name;
+                    row["TABLE_TYPE"] = "BASE TABLE";
+                    rows.push_back(std::move(row));
+                }
+                // One row per view
+                for (const auto& [view_name, view_sel] : views) {
+                    Row row;
+                    row["TABLE_CATALOG"] = "waldo";
+                    row["TABLE_SCHEMA"] = "public";
+                    row["TABLE_NAME"] = view_name;
+                    row["TABLE_TYPE"] = "VIEW";
+                    rows.push_back(std::move(row));
+                }
+                // Sort by table name for deterministic output
+                std::sort(rows.begin(), rows.end(), [](const Row& a, const Row& b) {
+                    return a.at("TABLE_NAME").value_or("") < b.at("TABLE_NAME").value_or("");
+                });
+            } else if (upper == "INFORMATION_SCHEMA.COLUMNS") {
+                for (const auto& [tbl_name, tbl] : tables) {
+                    const auto& schema = tbl.get_schema();
+                    for (size_t i = 0; i < schema.size(); ++i) {
+                        const auto& col = schema[i];
+                        if (col.type == "VECTOR") continue; // skip internal vector columns
+
+                        Row row;
+                        row["TABLE_CATALOG"] = "waldo";
+                        row["TABLE_SCHEMA"] = "public";
+                        row["TABLE_NAME"] = tbl_name;
+                        row["COLUMN_NAME"] = col.name;
+                        row["ORDINAL_POSITION"] = std::to_string(i + 1);
+                        row["COLUMN_DEFAULT"] = col.has_default ? std::optional<std::string>(col.default_value) : std::nullopt;
+                        row["IS_NULLABLE"] = col.not_null ? "NO" : "YES";
+                        row["DATA_TYPE"] = col.type;
+                        row["CHARACTER_MAXIMUM_LENGTH"] = col.varchar_max_len > 0
+                            ? std::optional<std::string>(std::to_string(col.varchar_max_len))
+                            : std::nullopt;
+                        rows.push_back(std::move(row));
+                    }
+                }
+                // Sort by table name, then ordinal position
+                std::sort(rows.begin(), rows.end(), [](const Row& a, const Row& b) {
+                    auto ta = a.at("TABLE_NAME").value_or("");
+                    auto tb = b.at("TABLE_NAME").value_or("");
+                    if (ta != tb) return ta < tb;
+                    return std::stoi(a.at("ORDINAL_POSITION").value_or("0")) <
+                           std::stoi(b.at("ORDINAL_POSITION").value_or("0"));
+                });
+            }
+
+            return rows;
+        }
+
         std::string execute_create(const CreateTableStatement& stmt) {
             if (tables.count(stmt.table_name)) {
                 return "Error: table '" + stmt.table_name + "' already exists";
@@ -812,6 +884,22 @@ class Executor {
                     }
                     results = std::move(filtered);
                 }
+            } else if (is_information_schema(stmt.table_name)) {
+                // --- INFORMATION_SCHEMA virtual table ---
+                results = generate_information_schema_rows(stmt.table_name);
+
+                // Apply WHERE filter
+                if (stmt.where_expr.has_value()) {
+                    bool use_full = has_subqueries(stmt.where_expr.value());
+                    std::vector<Row> filtered;
+                    for (const auto& row : results) {
+                        if (use_full ? evaluate_where_full(row, stmt.where_expr.value())
+                                     : evaluate_where(row, stmt.where_expr.value())) {
+                            filtered.push_back(row);
+                        }
+                    }
+                    results = std::move(filtered);
+                }
             } else if (tables.find(stmt.table_name) == tables.end() && views.count(stmt.table_name)) {
                 // --- View expansion: execute the stored SELECT, then apply outer query on top ---
                 auto [view_rows, view_cols] = execute_select_internal(views[stmt.table_name]);
@@ -1250,6 +1338,17 @@ class Executor {
                                     }
                                 }
                             }
+                        }
+                    } else if (is_information_schema(stmt.table_name)) {
+                        // INFORMATION_SCHEMA: hardcoded column order
+                        std::string upper = stmt.table_name;
+                        std::transform(upper.begin(), upper.end(), upper.begin(), ::toupper);
+                        if (upper == "INFORMATION_SCHEMA.TABLES") {
+                            col_names = {"TABLE_CATALOG", "TABLE_SCHEMA", "TABLE_NAME", "TABLE_TYPE"};
+                        } else if (upper == "INFORMATION_SCHEMA.COLUMNS") {
+                            col_names = {"TABLE_CATALOG", "TABLE_SCHEMA", "TABLE_NAME", "COLUMN_NAME",
+                                         "ORDINAL_POSITION", "COLUMN_DEFAULT", "IS_NULLABLE", "DATA_TYPE",
+                                         "CHARACTER_MAXIMUM_LENGTH"};
                         }
                     } else if (views.count(stmt.table_name)) {
                         // View: use the view's select column list for ordering
