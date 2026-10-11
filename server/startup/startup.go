@@ -74,15 +74,22 @@ func (s *vecdbServer) Execute(ctx context.Context, req *proto.QueryRequest) (*pr
 
 	// Log successful mutations to WAL and track view DDLs
 	if !isError && isMutating(sql) {
-		if err := s.eng.AppendWAL(sql); err != nil {
-			fmt.Fprintf(os.Stderr, "WAL write error: %v\n", err)
+		if s.eng.IsInTransaction() {
+			// Buffer WAL during transaction — flush happens on COMMIT
+			s.eng.BufferWAL(sql)
+		} else {
+			if err := s.eng.AppendWAL(sql); err != nil {
+				fmt.Fprintf(os.Stderr, "WAL write error: %v\n", err)
+			}
 		}
 
 		// Track CREATE/DROP VIEW
 		s.trackView(sql)
 
 		// Increment mutation counter (may trigger auto-snapshot)
-		s.eng.IncrementMutations()
+		if !s.eng.IsInTransaction() {
+			s.eng.IncrementMutations()
+		}
 	}
 
 	return &proto.QueryResponse{

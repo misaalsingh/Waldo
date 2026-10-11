@@ -960,6 +960,118 @@ class Table {
         bool is_row_alive(size_t id) const {
             return id < rows.size() && row_alive[id];
         }
+
+        // --- Undo methods for transaction rollback (Phase 26) ---
+
+        // Returns the row index of the last inserted row
+        size_t last_insert_id() const {
+            return next_id - 1;
+        }
+
+        // Undo an INSERT: mark row dead, remove from pk/unique/index tracking
+        void undo_insert(size_t row_index) {
+            if (row_index >= rows.size() || !row_alive[row_index]) return;
+
+            const Row& row = rows[row_index];
+
+            // Remove from PK tracking
+            for (const auto& col_def : schema) {
+                if (col_def.primary_key) {
+                    auto it = row.find(col_def.name);
+                    if (it != row.end() && it->second.has_value()) {
+                        pk_values.erase(it->second.value());
+                    }
+                }
+                if (col_def.unique) {
+                    auto it = row.find(col_def.name);
+                    if (it != row.end() && it->second.has_value()) {
+                        unique_values[col_def.name].erase(it->second.value());
+                    }
+                }
+            }
+
+            // Remove from B-tree indexes
+            for (auto& [idx_name, idx] : indexes) {
+                auto col_it = row.find(idx.get_column());
+                if (col_it != row.end() && col_it->second.has_value()) {
+                    idx.remove(row_index, col_it->second.value());
+                }
+            }
+
+            row_alive[row_index] = false;
+        }
+
+        // Undo a DELETE: mark row alive, restore pk/unique/index tracking
+        void undo_delete(size_t row_index, const std::string& pk_value,
+                         const std::unordered_map<std::string, std::string>& unique_vals_removed) {
+            if (row_index >= rows.size()) return;
+
+            row_alive[row_index] = true;
+
+            // Restore PK value
+            if (!pk_value.empty()) {
+                pk_values.insert(pk_value);
+            }
+
+            // Restore unique values
+            for (const auto& [col, val] : unique_vals_removed) {
+                unique_values[col].insert(val);
+            }
+
+            // Restore B-tree indexes
+            const Row& row = rows[row_index];
+            for (auto& [idx_name, idx] : indexes) {
+                auto col_it = row.find(idx.get_column());
+                if (col_it != row.end() && col_it->second.has_value()) {
+                    idx.insert(row_index, col_it->second.value());
+                }
+            }
+        }
+
+        // Undo an UPDATE: restore old column values, swap pk/unique tracking, update indexes
+        void undo_update(size_t row_index,
+                         const std::unordered_map<std::string, std::optional<std::string>>& old_values,
+                         const std::string& old_pk, const std::string& new_pk,
+                         const std::unordered_map<std::string, std::pair<std::string, std::string>>& old_new_unique) {
+            if (row_index >= rows.size() || !row_alive[row_index]) return;
+
+            // Swap PK tracking
+            if (!new_pk.empty()) pk_values.erase(new_pk);
+            if (!old_pk.empty()) pk_values.insert(old_pk);
+
+            // Swap unique tracking
+            for (const auto& [col, pair] : old_new_unique) {
+                if (!pair.second.empty()) unique_values[col].erase(pair.second);
+                if (!pair.first.empty()) unique_values[col].insert(pair.first);
+            }
+
+            // Update B-tree indexes: remove new values, insert old values
+            for (const auto& [col, old_val] : old_values) {
+                for (auto& [idx_name, idx] : indexes) {
+                    if (idx.get_column() == col) {
+                        // Remove current (new) value
+                        auto cur_it = rows[row_index].find(col);
+                        if (cur_it != rows[row_index].end() && cur_it->second.has_value()) {
+                            idx.remove(row_index, cur_it->second.value());
+                        }
+                        // Insert old value
+                        if (old_val.has_value()) {
+                            idx.insert(row_index, old_val.value());
+                        }
+                    }
+                }
+            }
+
+            // Restore old column values
+            for (const auto& [col, val] : old_values) {
+                rows[row_index][col] = val;
+            }
+        }
+
+        // Remove the last column from the schema (undo ALTER ADD COLUMN)
+        void undo_alter_add_column(const std::string& col_name) {
+            alter_drop_column(col_name);
+        }
 };
 
 #endif

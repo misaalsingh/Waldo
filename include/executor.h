@@ -14,6 +14,62 @@
 #include "parser.h"
 #include "table.h"
 
+// Undo types for transaction rollback
+enum class UndoType {
+    INSERT_UNDO,
+    DELETE_UNDO,
+    UPDATE_UNDO,
+    CREATE_TABLE_UNDO,
+    DROP_TABLE_UNDO,
+    CREATE_VIEW_UNDO,
+    DROP_VIEW_UNDO,
+    TRUNCATE_UNDO,
+    ALTER_ADD_UNDO,
+    CREATE_INDEX_UNDO,
+    DROP_INDEX_UNDO
+};
+
+// Undo log entry — captures enough state to reverse a single mutation
+struct UndoEntry {
+    UndoType type;
+    std::string table_name;
+
+    // INSERT_UNDO: row index to un-insert
+    size_t row_index = 0;
+
+    // DELETE_UNDO: row index + captured state to restore
+    std::string pk_value;
+    std::unordered_map<std::string, std::string> unique_vals_removed;
+
+    // UPDATE_UNDO: row index + old column values + old/new pk/unique
+    std::unordered_map<std::string, std::optional<std::string>> old_values;
+    std::string old_pk;
+    std::string new_pk;
+    std::unordered_map<std::string, std::pair<std::string, std::string>> old_new_unique;
+
+    // DROP_TABLE_UNDO / TRUNCATE_UNDO: stash the entire table
+    std::unique_ptr<Table> stashed_table;
+
+    // VIEW: stash view name + select statement
+    std::string view_name;
+    std::unique_ptr<SelectStatement> stashed_view;
+
+    // ALTER_ADD_UNDO: column name to remove
+    std::string column_name;
+
+    // INDEX: index info for recreating
+    std::string index_name;
+    std::string index_column;
+    std::string index_col_type;
+
+    // Move-only (because of unique_ptr members)
+    UndoEntry() = default;
+    UndoEntry(UndoEntry&&) = default;
+    UndoEntry& operator=(UndoEntry&&) = default;
+    UndoEntry(const UndoEntry&) = delete;
+    UndoEntry& operator=(const UndoEntry&) = delete;
+};
+
 class Executor {
     private:
         // The database catalog — table_name → Table
@@ -21,6 +77,10 @@ class Executor {
 
         // View catalog — view_name → stored SelectStatement
         std::unordered_map<std::string, SelectStatement> views;
+
+        // Transaction state (Phase 26)
+        bool in_transaction = false;
+        std::vector<UndoEntry> undo_log;
 
     public:
         // Main entry point — takes raw SQL, lexes, parses, executes
@@ -71,6 +131,15 @@ class Executor {
                     return execute_alter(parser.alter());
                 } else if (stmt_type == "TRUNCATE") {
                     return execute_truncate(parser.truncate());
+                } else if (stmt_type == "BEGIN") {
+                    parser.begin();
+                    return execute_begin();
+                } else if (stmt_type == "COMMIT") {
+                    parser.commit();
+                    return execute_commit();
+                } else if (stmt_type == "ROLLBACK") {
+                    parser.rollback();
+                    return execute_rollback();
                 } else {
                     return "Error: unknown statement type '" + stmt_type + "'";
                 }
@@ -94,6 +163,13 @@ class Executor {
             }
 
             tables.emplace(stmt.table_name, Table(stmt.table_name, stmt.columns));
+
+            if (in_transaction) {
+                UndoEntry undo;
+                undo.type = UndoType::CREATE_TABLE_UNDO;
+                undo.table_name = stmt.table_name;
+                undo_log.push_back(std::move(undo));
+            }
 
             std::string result = "Created table '" + stmt.table_name + "' (";
             for (size_t i = 0; i < stmt.columns.size(); i++) {
@@ -171,6 +247,15 @@ class Executor {
 
                     table.insert_row(final_values);
                     total_inserted++;
+
+                    // Record undo for transaction
+                    if (in_transaction) {
+                        UndoEntry undo;
+                        undo.type = UndoType::INSERT_UNDO;
+                        undo.table_name = stmt.table_name;
+                        undo.row_index = table.last_insert_id();
+                        undo_log.push_back(std::move(undo));
+                    }
                 }
                 return "Inserted " + std::to_string(total_inserted) + " row(s) into '" + stmt.table_name + "'";
             }
@@ -225,6 +310,15 @@ class Executor {
 
                 table.insert_row(final_values);
                 total_inserted++;
+
+                // Record undo for transaction
+                if (in_transaction) {
+                    UndoEntry undo;
+                    undo.type = UndoType::INSERT_UNDO;
+                    undo.table_name = stmt.table_name;
+                    undo.row_index = table.last_insert_id();
+                    undo_log.push_back(std::move(undo));
+                }
             }
 
             return "Inserted " + std::to_string(total_inserted) + " row(s) into '" + stmt.table_name + "'";
@@ -1262,6 +1356,40 @@ class Executor {
                 }
             }
 
+            // Capture undo info before deleting (need to know which rows will be deleted)
+            if (in_transaction) {
+                std::vector<float> no_vec;
+                auto candidate_rows = it->second.select_rows({"*"}, stmt.where_expr, no_vec, false, -1);
+                for (const auto& row : candidate_rows) {
+                    auto id_it = row.find("_id");
+                    if (id_it == row.end() || !id_it->second.has_value()) continue;
+                    size_t row_idx = std::stoull(id_it->second.value());
+
+                    UndoEntry undo;
+                    undo.type = UndoType::DELETE_UNDO;
+                    undo.table_name = stmt.table_name;
+                    undo.row_index = row_idx;
+
+                    // Capture pk value
+                    for (const auto& col_def : del_schema) {
+                        if (col_def.primary_key) {
+                            auto vit = row.find(col_def.name);
+                            if (vit != row.end() && vit->second.has_value()) {
+                                undo.pk_value = vit->second.value();
+                            }
+                        }
+                        if (col_def.unique) {
+                            auto vit = row.find(col_def.name);
+                            if (vit != row.end() && vit->second.has_value()) {
+                                undo.unique_vals_removed[col_def.name] = vit->second.value();
+                            }
+                        }
+                    }
+
+                    undo_log.push_back(std::move(undo));
+                }
+            }
+
             int deleted = it->second.delete_rows(stmt.where_expr);
             return "Deleted " + std::to_string(deleted) + " row(s) from '" + stmt.table_name + "'";
         }
@@ -1336,6 +1464,51 @@ class Executor {
                 }
             }
 
+            // Capture undo info before updating
+            if (in_transaction) {
+                std::vector<float> no_vec;
+                auto candidate_rows = it->second.select_rows({"*"}, stmt.where_expr, no_vec, false, -1);
+                for (const auto& row : candidate_rows) {
+                    auto id_it = row.find("_id");
+                    if (id_it == row.end() || !id_it->second.has_value()) continue;
+                    size_t row_idx = std::stoull(id_it->second.value());
+
+                    UndoEntry undo;
+                    undo.type = UndoType::UPDATE_UNDO;
+                    undo.table_name = stmt.table_name;
+                    undo.row_index = row_idx;
+
+                    // Capture old values for each SET column
+                    for (const auto& sc : stmt.set_clauses) {
+                        auto vit = row.find(sc.column);
+                        if (vit != row.end()) {
+                            undo.old_values[sc.column] = vit->second;
+                        } else {
+                            undo.old_values[sc.column] = std::nullopt;
+                        }
+
+                        // Track pk changes
+                        for (const auto& col_def : upd_schema) {
+                            if (col_def.name == sc.column && col_def.primary_key) {
+                                if (vit != row.end() && vit->second.has_value()) {
+                                    undo.old_pk = vit->second.value();
+                                }
+                                if (sc.value != "__NULL__") {
+                                    undo.new_pk = sc.value;
+                                }
+                            }
+                            if (col_def.name == sc.column && col_def.unique) {
+                                std::string old_uv = (vit != row.end() && vit->second.has_value()) ? vit->second.value() : "";
+                                std::string new_uv = (sc.value != "__NULL__") ? sc.value : "";
+                                undo.old_new_unique[col_def.name] = {old_uv, new_uv};
+                            }
+                        }
+                    }
+
+                    undo_log.push_back(std::move(undo));
+                }
+            }
+
             int updated = it->second.update_rows(stmt.set_clauses, stmt.where_expr);
             return "Updated " + std::to_string(updated) + " row(s) in '" + stmt.table_name + "'";
         }
@@ -1345,7 +1518,18 @@ class Executor {
             if (it == tables.end()) {
                 return "Error: table '" + stmt.table_name + "' does not exist";
             }
-            tables.erase(it);
+
+            if (in_transaction) {
+                UndoEntry undo;
+                undo.type = UndoType::DROP_TABLE_UNDO;
+                undo.table_name = stmt.table_name;
+                undo.stashed_table = std::make_unique<Table>(std::move(it->second));
+                undo_log.push_back(std::move(undo));
+                tables.erase(it);
+            } else {
+                tables.erase(it);
+            }
+
             return "Dropped table '" + stmt.table_name + "'";
         }
 
@@ -1417,6 +1601,15 @@ class Executor {
 
             if (stmt.action == AlterTableStatement::Action::ADD_COLUMN) {
                 it->second.alter_add_column(stmt.new_column);
+
+                if (in_transaction) {
+                    UndoEntry undo;
+                    undo.type = UndoType::ALTER_ADD_UNDO;
+                    undo.table_name = stmt.table_name;
+                    undo.column_name = stmt.new_column.name;
+                    undo_log.push_back(std::move(undo));
+                }
+
                 return "Added column '" + stmt.new_column.name + "' to '" + stmt.table_name + "'";
             } else {
                 it->second.alter_drop_column(stmt.drop_column);
@@ -1535,6 +1728,14 @@ class Executor {
                 return "Error: view '" + stmt.view_name + "' already exists";
             }
             views[stmt.view_name] = stmt.select_statement;
+
+            if (in_transaction) {
+                UndoEntry undo;
+                undo.type = UndoType::CREATE_VIEW_UNDO;
+                undo.view_name = stmt.view_name;
+                undo_log.push_back(std::move(undo));
+            }
+
             return "Created view '" + stmt.view_name + "'";
         }
 
@@ -1543,6 +1744,15 @@ class Executor {
             if (it == views.end()) {
                 return "Error: view '" + stmt.view_name + "' does not exist";
             }
+
+            if (in_transaction) {
+                UndoEntry undo;
+                undo.type = UndoType::DROP_VIEW_UNDO;
+                undo.view_name = stmt.view_name;
+                undo.stashed_view = std::make_unique<SelectStatement>(it->second);
+                undo_log.push_back(std::move(undo));
+            }
+
             views.erase(it);
             return "Dropped view '" + stmt.view_name + "'";
         }
@@ -1552,10 +1762,21 @@ class Executor {
             if (it == tables.end()) {
                 return "Error: table '" + stmt.table_name + "' does not exist";
             }
-            // Preserve schema, replace with a fresh table
-            auto schema = it->second.get_schema();
-            tables.erase(it);
-            tables.emplace(stmt.table_name, Table(stmt.table_name, schema));
+
+            if (in_transaction) {
+                UndoEntry undo;
+                undo.type = UndoType::TRUNCATE_UNDO;
+                undo.table_name = stmt.table_name;
+                undo.stashed_table = std::make_unique<Table>(std::move(it->second));
+                undo_log.push_back(std::move(undo));
+                tables.erase(it);
+                tables.emplace(stmt.table_name, Table(stmt.table_name, undo_log.back().stashed_table->get_schema()));
+            } else {
+                auto schema = it->second.get_schema();
+                tables.erase(it);
+                tables.emplace(stmt.table_name, Table(stmt.table_name, schema));
+            }
+
             return "Truncated table '" + stmt.table_name + "'";
         }
 
@@ -1577,6 +1798,15 @@ class Executor {
             } catch (const std::exception& e) {
                 return std::string("Error: ") + e.what();
             }
+
+            if (in_transaction) {
+                UndoEntry undo;
+                undo.type = UndoType::CREATE_INDEX_UNDO;
+                undo.table_name = stmt.table_name;
+                undo.index_name = stmt.index_name;
+                undo_log.push_back(std::move(undo));
+            }
+
             return "Created index '" + stmt.index_name + "' on " + stmt.table_name + "(" + stmt.column_name + ")";
         }
 
@@ -1585,6 +1815,22 @@ class Executor {
             if (it == tables.end()) {
                 return "Error: table '" + stmt.table_name + "' does not exist";
             }
+
+            if (in_transaction) {
+                // Capture index info before dropping
+                const auto& idxs = it->second.get_indexes();
+                auto idx_it = idxs.find(stmt.index_name);
+                if (idx_it != idxs.end()) {
+                    UndoEntry undo;
+                    undo.type = UndoType::DROP_INDEX_UNDO;
+                    undo.table_name = stmt.table_name;
+                    undo.index_name = stmt.index_name;
+                    undo.index_column = idx_it->second.get_column();
+                    undo.index_col_type = idx_it->second.get_type();
+                    undo_log.push_back(std::move(undo));
+                }
+            }
+
             try {
                 it->second.drop_index(stmt.index_name);
             } catch (const std::exception& e) {
@@ -1606,6 +1852,117 @@ class Executor {
                 output += "  " + name + " ON " + idx.get_column() + " (" + idx.get_type() + ", " + std::to_string(idx.size()) + " keys)\n";
             }
             return output;
+        }
+
+        // --- Transaction handlers (Phase 26) ---
+
+        std::string execute_begin() {
+            if (in_transaction) {
+                return "Error: transaction already in progress";
+            }
+            in_transaction = true;
+            undo_log.clear();
+            return "BEGIN";
+        }
+
+        std::string execute_commit() {
+            if (!in_transaction) {
+                return "Error: no transaction in progress";
+            }
+            in_transaction = false;
+            undo_log.clear(); // discard undo log — changes are permanent
+            return "COMMIT";
+        }
+
+        std::string execute_rollback() {
+            if (!in_transaction) {
+                return "Error: no transaction in progress";
+            }
+            apply_undo_log();
+            in_transaction = false;
+            undo_log.clear();
+            return "ROLLBACK";
+        }
+
+        void apply_undo_log() {
+            // Apply in reverse order
+            for (int i = (int)undo_log.size() - 1; i >= 0; i--) {
+                auto& entry = undo_log[i];
+                switch (entry.type) {
+                    case UndoType::INSERT_UNDO: {
+                        auto it = tables.find(entry.table_name);
+                        if (it != tables.end()) {
+                            it->second.undo_insert(entry.row_index);
+                        }
+                        break;
+                    }
+                    case UndoType::DELETE_UNDO: {
+                        auto it = tables.find(entry.table_name);
+                        if (it != tables.end()) {
+                            it->second.undo_delete(entry.row_index, entry.pk_value, entry.unique_vals_removed);
+                        }
+                        break;
+                    }
+                    case UndoType::UPDATE_UNDO: {
+                        auto it = tables.find(entry.table_name);
+                        if (it != tables.end()) {
+                            it->second.undo_update(entry.row_index, entry.old_values,
+                                                    entry.old_pk, entry.new_pk, entry.old_new_unique);
+                        }
+                        break;
+                    }
+                    case UndoType::CREATE_TABLE_UNDO: {
+                        tables.erase(entry.table_name);
+                        break;
+                    }
+                    case UndoType::DROP_TABLE_UNDO: {
+                        if (entry.stashed_table) {
+                            tables.emplace(entry.table_name, std::move(*entry.stashed_table));
+                        }
+                        break;
+                    }
+                    case UndoType::CREATE_VIEW_UNDO: {
+                        views.erase(entry.view_name);
+                        break;
+                    }
+                    case UndoType::DROP_VIEW_UNDO: {
+                        if (entry.stashed_view) {
+                            views[entry.view_name] = *entry.stashed_view;
+                        }
+                        break;
+                    }
+                    case UndoType::TRUNCATE_UNDO: {
+                        if (entry.stashed_table) {
+                            tables.erase(entry.table_name);
+                            tables.emplace(entry.table_name, std::move(*entry.stashed_table));
+                        }
+                        break;
+                    }
+                    case UndoType::ALTER_ADD_UNDO: {
+                        auto it = tables.find(entry.table_name);
+                        if (it != tables.end()) {
+                            it->second.undo_alter_add_column(entry.column_name);
+                        }
+                        break;
+                    }
+                    case UndoType::CREATE_INDEX_UNDO: {
+                        auto it = tables.find(entry.table_name);
+                        if (it != tables.end()) {
+                            try { it->second.drop_index(entry.index_name); } catch (...) {}
+                        }
+                        break;
+                    }
+                    case UndoType::DROP_INDEX_UNDO: {
+                        auto it = tables.find(entry.table_name);
+                        if (it != tables.end()) {
+                            try {
+                                it->second.create_index(entry.index_name, entry.index_column, entry.index_col_type);
+                            } catch (...) {}
+                        }
+                        break;
+                    }
+                }
+            }
         }
 };
 
