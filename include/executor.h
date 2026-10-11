@@ -36,6 +36,9 @@ class Executor {
                     if (parser.peek_next_keyword() == "VIEW") {
                         return execute_create_view(parser.create_view());
                     }
+                    if (parser.peek_next_keyword() == "INDEX") {
+                        return execute_create_index(parser.create_index());
+                    }
                     return execute_create(parser.create());
                 } else if (stmt_type == "INSERT") {
                     return execute_insert(parser.insert());
@@ -53,8 +56,14 @@ class Executor {
                     if (parser.peek_next_keyword() == "VIEW") {
                         return execute_drop_view(parser.drop_view());
                     }
+                    if (parser.peek_next_keyword() == "INDEX") {
+                        return execute_drop_index(parser.drop_index());
+                    }
                     return execute_drop(parser.drop());
                 } else if (stmt_type == "SHOW") {
+                    if (parser.peek_next_keyword() == "INDEXES") {
+                        return execute_show_indexes(parser.show_indexes());
+                    }
                     return execute_show(parser.show());
                 } else if (stmt_type == "DESCRIBE") {
                     return execute_describe(parser.describe());
@@ -735,11 +744,6 @@ class Executor {
                 // Check if WHERE has subqueries — if so, we need full eval in post-processing
                 bool where_has_subqueries = stmt.where_expr.has_value() && has_subqueries(stmt.where_expr.value());
 
-                // When ORDER BY is present, fetch all rows (sort needs everything)
-                int fetch_limit = (!stmt.order_by_column.empty() || stmt.has_aggregates ||
-                                   !stmt.group_by_columns.empty() || stmt.distinct || where_has_subqueries)
-                    ? -1 : stmt.limit;
-
                 // For aggregates/group by, always fetch all columns
                 bool need_all_cols = stmt.has_aggregates || !stmt.group_by_columns.empty() || where_has_subqueries;
                 // Also need all cols if we have expressions (arithmetic, CASE)
@@ -755,26 +759,83 @@ class Executor {
                 std::vector<std::string> fetch_cols = need_all_cols
                     ? std::vector<std::string>{"*"} : stmt.columns;
 
-                // Pass WHERE to table only if it doesn't have subqueries
-                auto table_where = where_has_subqueries ? std::nullopt : stmt.where_expr;
+                // --- Try index-aware execution ---
+                bool used_index = false;
 
-                results = it->second.select_rows(
-                    fetch_cols,
-                    table_where,
-                    stmt.similar_vector,
-                    stmt.has_similar,
-                    fetch_limit
-                );
+                // Index-aware WHERE: simple CONDITION on an indexed column
+                if (!used_index && stmt.where_expr.has_value() && !where_has_subqueries &&
+                    !stmt.has_similar && stmt.joins.empty()) {
+                    const WhereExpr& wexpr = stmt.where_expr.value();
+                    if (wexpr.type == WhereExpr::Type::CONDITION && !wexpr.condition.has_function &&
+                        !wexpr.condition.has_subquery) {
+                        const WhereCondition& cond = wexpr.condition;
+                        BTreeIndex* idx = it->second.find_index_for_column(cond.column);
+                        if (idx) {
+                            std::vector<size_t> candidates;
+                            bool can_use = false;
 
-                // Post-filter with subquery-aware evaluator
-                if (where_has_subqueries && stmt.where_expr.has_value()) {
-                    std::vector<Row> filtered;
-                    for (const auto& row : results) {
-                        if (evaluate_where_full(row, stmt.where_expr.value())) {
-                            filtered.push_back(row);
+                            if (cond.op == "=") {
+                                candidates = idx->lookup_eq(cond.value);
+                                can_use = true;
+                            } else if (cond.op == ">") {
+                                candidates = idx->lookup_range(cond.value, "", true, false, false, false);
+                                can_use = true;
+                            } else if (cond.op == ">=") {
+                                candidates = idx->lookup_range(cond.value, "", true, false, true, false);
+                                can_use = true;
+                            } else if (cond.op == "<") {
+                                candidates = idx->lookup_range("", cond.value, false, true, false, false);
+                                can_use = true;
+                            } else if (cond.op == "<=") {
+                                candidates = idx->lookup_range("", cond.value, false, true, false, true);
+                                can_use = true;
+                            } else if (cond.op == "BETWEEN") {
+                                candidates = idx->lookup_range(cond.value, cond.value2, true, true, true, true);
+                                can_use = true;
+                            }
+
+                            if (can_use) {
+                                // When ORDER BY is present, fetch all candidates (no early limit)
+                                int fetch_limit = (!stmt.order_by_column.empty() || stmt.has_aggregates ||
+                                                   !stmt.group_by_columns.empty() || stmt.distinct)
+                                    ? -1 : stmt.limit;
+                                // Still apply full WHERE (index gives candidates, WHERE validates)
+                                results = it->second.select_rows_with_candidates(
+                                    fetch_cols, stmt.where_expr, candidates, fetch_limit);
+                                used_index = true;
+                            }
                         }
                     }
-                    results = std::move(filtered);
+                }
+
+                // Fallback: full table scan
+                if (!used_index) {
+                    // When ORDER BY is present, fetch all rows (sort needs everything)
+                    int fetch_limit = (!stmt.order_by_column.empty() || stmt.has_aggregates ||
+                                       !stmt.group_by_columns.empty() || stmt.distinct || where_has_subqueries)
+                        ? -1 : stmt.limit;
+
+                    // Pass WHERE to table only if it doesn't have subqueries
+                    auto table_where = where_has_subqueries ? std::nullopt : stmt.where_expr;
+
+                    results = it->second.select_rows(
+                        fetch_cols,
+                        table_where,
+                        stmt.similar_vector,
+                        stmt.has_similar,
+                        fetch_limit
+                    );
+
+                    // Post-filter with subquery-aware evaluator
+                    if (where_has_subqueries && stmt.where_expr.has_value()) {
+                        std::vector<Row> filtered;
+                        for (const auto& row : results) {
+                            if (evaluate_where_full(row, stmt.where_expr.value())) {
+                                filtered.push_back(row);
+                            }
+                        }
+                        results = std::move(filtered);
+                    }
                 }
             }
 
@@ -944,15 +1005,66 @@ class Executor {
 
             // --- ORDER BY ---
             if (!stmt.order_by_column.empty() && results.size() > 1) {
-                std::sort(results.begin(), results.end(),
-                    [&](const Row& a, const Row& b) {
-                        auto ait = a.find(stmt.order_by_column);
-                        auto bit = b.find(stmt.order_by_column);
-                        std::string av = (ait != a.end() && ait->second.has_value()) ? ait->second.value() : "";
-                        std::string bv = (bit != b.end() && bit->second.has_value()) ? bit->second.value() : "";
-                        return compare_values(av, bv, stmt.order_by_desc);
+                bool sorted_by_index = false;
+
+                // Try index-based ORDER BY for single-table, non-aggregate, non-distinct queries
+                if (!stmt.has_aggregates && stmt.group_by_columns.empty() && !stmt.distinct &&
+                    stmt.joins.empty() && !stmt.has_subquery_source) {
+                    auto tbl_it = tables.find(stmt.table_name);
+                    if (tbl_it != tables.end()) {
+                        BTreeIndex* idx = tbl_it->second.find_index_for_column(stmt.order_by_column);
+                        if (idx) {
+                            // Get row IDs in index order
+                            auto ordered_ids = idx->scan_ordered(stmt.order_by_desc);
+
+                            // Build a set of _id values in current results for quick lookup
+                            std::unordered_set<std::string> result_ids;
+                            for (const auto& row : results) {
+                                auto id_it = row.find("_id");
+                                if (id_it != row.end() && id_it->second.has_value()) {
+                                    result_ids.insert(id_it->second.value());
+                                }
+                            }
+
+                            // Build a map from _id to row for reordering
+                            std::unordered_map<std::string, const Row*> id_to_row;
+                            for (const auto& row : results) {
+                                auto id_it = row.find("_id");
+                                if (id_it != row.end() && id_it->second.has_value()) {
+                                    id_to_row[id_it->second.value()] = &row;
+                                }
+                            }
+
+                            std::vector<Row> sorted;
+                            for (size_t rid : ordered_ids) {
+                                std::string rid_str = std::to_string(rid);
+                                if (result_ids.count(rid_str)) {
+                                    auto ptr = id_to_row.find(rid_str);
+                                    if (ptr != id_to_row.end()) {
+                                        sorted.push_back(*ptr->second);
+                                    }
+                                }
+                            }
+                            // Include any rows without _id (shouldn't happen, but be safe)
+                            if (sorted.size() == results.size()) {
+                                results = std::move(sorted);
+                                sorted_by_index = true;
+                            }
+                        }
                     }
-                );
+                }
+
+                if (!sorted_by_index) {
+                    std::sort(results.begin(), results.end(),
+                        [&](const Row& a, const Row& b) {
+                            auto ait = a.find(stmt.order_by_column);
+                            auto bit = b.find(stmt.order_by_column);
+                            std::string av = (ait != a.end() && ait->second.has_value()) ? ait->second.value() : "";
+                            std::string bv = (bit != b.end() && bit->second.has_value()) ? bit->second.value() : "";
+                            return compare_values(av, bv, stmt.order_by_desc);
+                        }
+                    );
+                }
             }
 
             // --- DISTINCT ---
@@ -1180,6 +1292,14 @@ class Executor {
                 }
                 output += "\n";
             }
+            // Show indexes if any
+            const auto& idxs = it->second.get_indexes();
+            if (!idxs.empty()) {
+                output += "Indexes:\n";
+                for (const auto& [name, idx] : idxs) {
+                    output += "  " + name + " ON " + idx.get_column() + "\n";
+                }
+            }
             return output;
         }
 
@@ -1331,6 +1451,55 @@ class Executor {
             tables.erase(it);
             tables.emplace(stmt.table_name, Table(stmt.table_name, schema));
             return "Truncated table '" + stmt.table_name + "'";
+        }
+
+        std::string execute_create_index(const CreateIndexStatement& stmt) {
+            auto it = tables.find(stmt.table_name);
+            if (it == tables.end()) {
+                return "Error: table '" + stmt.table_name + "' does not exist";
+            }
+            // Find column type from schema
+            std::string col_type = "TEXT";
+            for (const auto& col : it->second.get_schema()) {
+                if (col.name == stmt.column_name) {
+                    col_type = col.type;
+                    break;
+                }
+            }
+            try {
+                it->second.create_index(stmt.index_name, stmt.column_name, col_type);
+            } catch (const std::exception& e) {
+                return std::string("Error: ") + e.what();
+            }
+            return "Created index '" + stmt.index_name + "' on " + stmt.table_name + "(" + stmt.column_name + ")";
+        }
+
+        std::string execute_drop_index(const DropIndexStatement& stmt) {
+            auto it = tables.find(stmt.table_name);
+            if (it == tables.end()) {
+                return "Error: table '" + stmt.table_name + "' does not exist";
+            }
+            try {
+                it->second.drop_index(stmt.index_name);
+            } catch (const std::exception& e) {
+                return std::string("Error: ") + e.what();
+            }
+            return "Dropped index '" + stmt.index_name + "' from '" + stmt.table_name + "'";
+        }
+
+        std::string execute_show_indexes(const ShowIndexesStatement& stmt) {
+            auto it = tables.find(stmt.table_name);
+            if (it == tables.end()) {
+                return "Error: table '" + stmt.table_name + "' does not exist";
+            }
+            const auto& idxs = it->second.get_indexes();
+            if (idxs.empty()) return "(0 indexes)";
+
+            std::string output = "Indexes on '" + stmt.table_name + "':\n";
+            for (const auto& [name, idx] : idxs) {
+                output += "  " + name + " ON " + idx.get_column() + " (" + idx.get_type() + ", " + std::to_string(idx.size()) + " keys)\n";
+            }
+            return output;
         }
 };
 

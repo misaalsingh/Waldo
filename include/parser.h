@@ -252,6 +252,24 @@ struct DropViewStatement {
     std::string view_name;
 };
 
+// CREATE INDEX idx ON table(col);
+struct CreateIndexStatement {
+    std::string index_name;
+    std::string table_name;
+    std::string column_name;
+};
+
+// DROP INDEX idx ON table;
+struct DropIndexStatement {
+    std::string index_name;
+    std::string table_name;
+};
+
+// SHOW INDEXES ON table;
+struct ShowIndexesStatement {
+    std::string table_name;
+};
+
 class Parser {
     private:
         std::vector<Token> tokens;
@@ -1227,6 +1245,41 @@ class Parser {
             return stmt;
         }
 
+        // CREATE INDEX idx ON table(col);
+        CreateIndexStatement parse_create_index() {
+            CreateIndexStatement stmt;
+            expect(TokenType::KEYWORD, "CREATE");
+            expect(TokenType::KEYWORD, "INDEX");
+            stmt.index_name = expect(TokenType::IDENTIFIER).value;
+            expect(TokenType::KEYWORD, "ON");
+            stmt.table_name = expect(TokenType::IDENTIFIER).value;
+            expect(TokenType::PUNCTUATION, "(");
+            stmt.column_name = expect(TokenType::IDENTIFIER).value;
+            expect(TokenType::PUNCTUATION, ")");
+            return stmt;
+        }
+
+        // DROP INDEX idx ON table;
+        DropIndexStatement parse_drop_index() {
+            DropIndexStatement stmt;
+            expect(TokenType::KEYWORD, "DROP");
+            expect(TokenType::KEYWORD, "INDEX");
+            stmt.index_name = expect(TokenType::IDENTIFIER).value;
+            expect(TokenType::KEYWORD, "ON");
+            stmt.table_name = expect(TokenType::IDENTIFIER).value;
+            return stmt;
+        }
+
+        // SHOW INDEXES ON table;
+        ShowIndexesStatement parse_show_indexes() {
+            ShowIndexesStatement stmt;
+            expect(TokenType::KEYWORD, "SHOW");
+            expect(TokenType::KEYWORD, "INDEXES");
+            expect(TokenType::KEYWORD, "ON");
+            stmt.table_name = expect(TokenType::IDENTIFIER).value;
+            return stmt;
+        }
+
         // Check if a keyword is a built-in function (not an aggregate)
         static bool is_builtin_function(const std::string& name) {
             static const std::unordered_set<std::string> funcs = {
@@ -1333,6 +1386,9 @@ class Parser {
         TruncateStatement truncate() { return parse_truncate(); }
         CreateViewStatement create_view() { return parse_create_view(); }
         DropViewStatement drop_view() { return parse_drop_view(); }
+        CreateIndexStatement create_index() { return parse_create_index(); }
+        DropIndexStatement drop_index() { return parse_drop_index(); }
+        ShowIndexesStatement show_indexes() { return parse_show_indexes(); }
         // Peek at the token after the current one (for CREATE VIEW vs CREATE TABLE dispatch)
         std::string peek_next_keyword() {
             if (pos + 1 < tokens.size() && tokens[pos + 1].type == TokenType::KEYWORD) {

@@ -67,7 +67,9 @@ class Lexer {
                 "TRUNCATE", "EXISTS",
                 "UNION", "INTERSECT", "EXCEPT", "ALL",
                 // Phase 17 additions
-                "VIEW"
+                "VIEW",
+                // Phase 24 additions
+                "INDEX", "INDEXES"
             };
             return kw;
         }
