@@ -17,6 +17,7 @@ import (
 	"github.com/vecdb/vecdb/server/importer"
 	"github.com/vecdb/vecdb/server/rewriter"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials"
 )
 
 type vecdbServer struct {
@@ -219,6 +220,8 @@ type Config struct {
 	DataDir          string
 	ModelsPath       string
 	SnapshotInterval int64 // auto-snapshot after N mutations (0 = disabled, default 1000)
+	TLSCertPath      string
+	TLSKeyPath       string
 }
 
 // StartServer starts the gRPC server with the given configuration.
@@ -290,6 +293,17 @@ func StartServer(cfg Config) error {
 	}
 
 	var opts []grpc.ServerOption
+	if cfg.TLSCertPath != "" && cfg.TLSKeyPath != "" {
+		creds, err := credentials.NewServerTLSFromFile(cfg.TLSCertPath, cfg.TLSKeyPath)
+		if err != nil {
+			return fmt.Errorf("load TLS cert/key: %w", err)
+		}
+		opts = append(opts, grpc.Creds(creds))
+		fmt.Println("tls: enabled")
+	} else {
+		fmt.Println("tls: disabled (no cert/key configured)")
+	}
+
 	if cfg.UserStore != nil {
 		if cfg.UserStore.HasUsers() {
 			users, _ := cfg.UserStore.ListUsers()

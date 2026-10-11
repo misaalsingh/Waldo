@@ -80,6 +80,10 @@ func configEnvVar(key string) string {
 		return "VECDB_OPENAI_API_KEY"
 	case "port":
 		return "VECDB_PORT"
+	case "tls-cert":
+		return "VECDB_TLS_CERT"
+	case "tls-key":
+		return "VECDB_TLS_KEY"
 	default:
 		return ""
 	}

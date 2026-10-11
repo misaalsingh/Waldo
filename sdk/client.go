@@ -6,6 +6,7 @@ import (
 
 	"github.com/vecdb/vecdb/proto"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
 )
 
@@ -18,6 +19,22 @@ type Client struct {
 // Connect dials the VecDB server at the given address (e.g. "localhost:50051").
 func Connect(addr string) (*Client, error) {
 	conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		return nil, fmt.Errorf("vecdb: dial failed: %w", err)
+	}
+	return &Client{
+		conn:   conn,
+		client: proto.NewVecDBClient(conn),
+	}, nil
+}
+
+// ConnectWithTLS dials the VecDB server using TLS with the given CA certificate file.
+func ConnectWithTLS(addr, caCertPath string) (*Client, error) {
+	creds, err := credentials.NewClientTLSFromFile(caCertPath, "")
+	if err != nil {
+		return nil, fmt.Errorf("vecdb: load TLS cert: %w", err)
+	}
+	conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(creds))
 	if err != nil {
 		return nil, fmt.Errorf("vecdb: dial failed: %w", err)
 	}

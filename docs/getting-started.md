@@ -124,3 +124,14 @@ VecDB uses a Write-Ahead Log (WAL) to persist data across server restarts. See [
 | SIMILAR TO | `SELECT * FROM t WHERE col SIMILAR TO 'text';` |
 
 Aggregate functions: `COUNT`, `SUM`, `AVG`, `MIN`, `MAX`.
+
+
+Test queries via CLI:                                                                          │
+│ SELECT * FROM INFORMATION_SCHEMA.TABLES;                                                       │
+│ SELECT table_name FROM INFORMATION_SCHEMA.TABLES WHERE table_type = 'BASE TABLE';              │
+│ SELECT table_name FROM INFORMATION_SCHEMA.TABLES WHERE table_type = 'VIEW';                    │
+│ SELECT column_name, data_type, is_nullable FROM INFORMATION_SCHEMA.COLUMNS WHERE table_name =  │
+│ 'employees';                                                                                   │
+│ SELECT * FROM information_schema.tables;  -- case insensitive                                  │
+│ SELECT COUNT(*) FROM INFORMATION_SCHEMA.TABLES;                                                │
+│ SELECT * FROM INFORMATION_SCHEMA.TRIGGERS;

@@ -720,6 +720,19 @@ class Parser {
             } else {
                 stmt.table_name = expect(TokenType::IDENTIFIER).value;
 
+                // Dotted table name (e.g. INFORMATION_SCHEMA.TABLES)
+                if (current_token().type == TokenType::PUNCTUATION && current_token().value == ".") {
+                    advance(); // consume '.'
+                    // Next token may be KEYWORD (e.g. TABLES) or IDENTIFIER (e.g. COLUMNS)
+                    Token next = current_token();
+                    if (next.type == TokenType::KEYWORD || next.type == TokenType::IDENTIFIER) {
+                        stmt.table_name += "." + next.value;
+                        advance();
+                    } else {
+                        throw std::runtime_error("Parse error: expected table name after '.'");
+                    }
+                }
+
                 // Optional table alias
                 if (current_token().type == TokenType::KEYWORD && current_token().value == "AS") {
                     advance();

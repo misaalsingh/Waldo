@@ -13,6 +13,7 @@ import (
 	"github.com/vecdb/vecdb/server/auth"
 	"golang.org/x/term"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/metadata"
 )
@@ -52,8 +53,20 @@ func runTUI() {
 		password = string(pw)
 	}
 
-	// Connect
-	conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	// Connect with optional TLS
+	var creds credentials.TransportCredentials
+	if tlsCert := GetConfigValue("tls-cert"); tlsCert != "" {
+		var tlsErr error
+		creds, tlsErr = credentials.NewClientTLSFromFile(tlsCert, "")
+		if tlsErr != nil {
+			fmt.Fprintf(os.Stderr, "TLS error: %v\n", tlsErr)
+			os.Exit(1)
+		}
+	} else {
+		creds = insecure.NewCredentials()
+	}
+
+	conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(creds))
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Failed to connect: %v\n", err)
 		os.Exit(1)
