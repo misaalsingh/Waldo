@@ -4,58 +4,37 @@ A vector-native SQL database engine built from scratch in C++ and Go.
 
 ## What is this
 
-I built a SQL database engine from the ground up — lexer, parser, query executor, vector index, the whole thing — in C++ (learning it along the way) with a Go API layer on top. It stores structured and unstructured data together, auto-embeds text columns via OpenAI, and lets you run semantic similarity searches using plain SQL. No special vector syntax, no separate vector store — just SQL.
-
-## Features
-
-**SQL Engine** — Hand-written lexer and parser, AST-based query executor. Supports SELECT, INSERT, UPDATE, DELETE, JOINs, GROUP BY with aggregates, ORDER BY, LIMIT, subqueries, and views.
-
-**Vector-Native Mode** — Mark a column as `TEXT EMBED` and inserts automatically generate vector embeddings. Query with `SIMILAR TO 'some text'` to search by meaning, not exact match.
-
-**Persistence** — Write-ahead log (WAL) ensures data survives server restarts. Mutations are logged and replayed on startup.
-
-**Authentication** — bcrypt-hashed user management. When users exist, the server enforces auth over gRPC.
-
-**gRPC API + Go SDK** — Protobuf-defined API. The Go SDK wraps it for programmatic access.
-
-**Docker Deployment** — Multi-stage Dockerfile and docker-compose for single-command deployment.
-
-**Interactive CLI** — psql-style REPL that connects to the server over gRPC.
+A SQL database engine built from the ground up — lexer, parser, query executor, vector index — in C++ with a Go API layer on top. It stores structured and unstructured data together, auto-embeds text columns, and lets you run semantic similarity searches using plain SQL. No special vector syntax, no separate vector store — just SQL.
 
 ## Architecture
 
 ```
-┌─────────┐     gRPC      ┌────────────┐     CGo      ┌──────────────┐
-│  Client  │ ──────────── │  Go Server  │ ──────────── │  C++ Engine  │
-│ CLI / SDK│              │  API Layer  │              │ Lexer/Parser │
-└─────────┘              │  Auth / WAL │              │  Executor    │
-                          └────────────┘              │ Vector Index │
-                                                      └──────────────┘
+┌─────────────┐     gRPC      ┌──────────────┐     CGo      ┌──────────────┐
+│   Clients    │ ──────────── │  Go Server    │ ──────────── │  C++ Engine  │
+│ CLI/TUI/SDK  │              │ Auth/WAL/TLS  │              │ Lexer/Parser │
+└─────────────┘              │ Embeddings    │              │  Executor    │
+                              └──────────────┘              │ Vector Index │
+                                                            │ B-Tree Index │
+                                                            └──────────────┘
 ```
 
 ## Quick Start
 
-### Build
-
 ```bash
-# C++ engine
-cd build && cmake .. && make -j4 && cd ..
+# Build the C++ engine
+cd VecDB/build && cmake .. && make -j4 && cd ..
 
-# Waldo binary
+# Build the waldo binary
 go build -o waldo ./cmd/waldo
-```
 
-### Run
-
-```bash
 # Start the server
 ./waldo server start
 
-# Connect
+# Connect with the CLI
 ./waldo cli
 
-# Query
-CREATE TABLE users (id INT, name TEXT, age INT);
+# Run SQL
+CREATE TABLE users (id INT PRIMARY KEY, name TEXT, age INT);
 INSERT INTO users VALUES (1, 'Alice', 30);
 SELECT * FROM users WHERE age > 20;
 ```
@@ -63,7 +42,8 @@ SELECT * FROM users WHERE age > 20;
 ### Docker
 
 ```bash
-docker compose up
+docker compose up -d
+./waldo cli
 ```
 
 ### Vector Search
@@ -78,39 +58,67 @@ INSERT INTO docs VALUES (1, 'The quick brown fox jumps over the lazy dog');
 SELECT * FROM docs WHERE content SIMILAR TO 'animals jumping';
 ```
 
-## Supported SQL
+## Features
 
-| Category | Statements |
-|---|---|
-| DDL | `CREATE TABLE`, `DROP TABLE`, `CREATE VIEW`, `DROP VIEW` |
-| DML | `INSERT`, `SELECT`, `UPDATE`, `DELETE` |
-| Queries | `WHERE`, `JOIN`, `ORDER BY`, `GROUP BY`, `LIMIT`, subqueries |
-| Aggregates | `COUNT`, `SUM`, `AVG`, `MIN`, `MAX` |
-| Vector | `SIMILAR TO` (semantic similarity search) |
-| Utility | `SHOW TABLES`, `DESCRIBE` |
+- **[SQL Engine](docs/sql-reference.md)** — Full SQL support: SELECT, INSERT, UPDATE, DELETE, JOINs, GROUP BY, ORDER BY, LIMIT, subqueries, views, set operations, transactions
+- **[Vector-Native Mode](docs/vector-search.md)** — `TEXT EMBED` columns auto-embed on INSERT; query with `SIMILAR TO` for semantic search
+- **[Model Registry](docs/vector-search.md#model-registry)** — Register OpenAI, Ollama, or custom embedding models
+- **[Interactive CLI](docs/getting-started.md#connect-with-the-cli)** — psql-style REPL over gRPC
+- **[Terminal UI](docs/tui.md)** — k9s-style database explorer with table browser, query editor, result grid, and live stats
+- **[Python SDK](docs/python-sdk.md)** — gRPC client, DB-API 2.0, LangChain, LlamaIndex, and SQLAlchemy adapters
+- **[Authentication](docs/auth.md)** — bcrypt-hashed user management with gRPC auth enforcement
+- **[TLS](docs/auth.md#tls)** — Encrypted gRPC connections
+- **[Persistence](docs/wal.md)** — Write-ahead log + snapshots for crash recovery
+- **[B-Tree Indexes](docs/sql-reference.md#indexes)** — `CREATE INDEX` on scalar columns for faster queries
+- **[Constraints](docs/sql-reference.md#constraints)** — PRIMARY KEY, NOT NULL, UNIQUE, FOREIGN KEY, CHECK, DEFAULT
+- **[Transactions](docs/sql-reference.md#transactions)** — BEGIN, COMMIT, ROLLBACK
+- **[Docker Deployment](docs/docker.md)** — Multi-stage Dockerfile and docker-compose
+- **[Data Import](docs/sql-reference.md#data-import)** — CSV and JSON import via `waldo import`
 
 ## Tech Stack
 
 - **C++20** — database engine (lexer, parser, executor, vector index, SIMD distance kernels)
-- **Go** — gRPC server, WAL, auth, CLI, SDK
+- **Go** — gRPC server, WAL, auth, CLI, TUI, SDK
 - **gRPC / Protobuf** — client-server protocol
-- **OpenAI API** — embedding generation for vector-native mode
+- **OpenAI / Ollama** — embedding generation for vector-native mode
 
 ## Project Structure
 
 ```
 VecDB/
-├── src/            # C++ engine source
-├── include/        # C++ headers
-├── api/            # CGo bridge between Go and C++
-├── server/         # Go gRPC server
+├── src/              # C++ engine source
+├── include/          # C++ headers
+├── api/              # CGo bridge between Go and C++
+├── server/           # Go gRPC server
+│   ├── startup/      #   Server bootstrap + TLS
+│   ├── engine/       #   C++ engine wrapper + WAL + snapshots
+│   ├── auth/         #   User authentication
+│   ├── embedding/    #   Model registry + embedders
+│   ├── rewriter/     #   TEXT EMBED / SIMILAR TO rewriting
+│   └── importer/     #   CSV/JSON data import
 ├── cmd/
-│   ├── waldo/      # CLI binary (server, config, auth, REPL)
-│   └── cli/        # Standalone CLI client
-├── sdk/            # Go client SDK
-├── proto/          # Protobuf definitions
-├── tests/          # C++ tests
-├── docs/           # Documentation
-├── Dockerfile      # Multi-stage build
+│   ├── waldo/        # CLI binary (server, config, auth, REPL, TUI)
+│   │   └── tui/      #   Terminal UI (bubbletea)
+│   └── cli/          # Standalone CLI client
+├── sdk/
+│   ├── client.go     # Go client SDK
+│   └── python/       # Python SDK (waldo-db)
+├── proto/            # Protobuf definitions
+├── tests/            # C++ tests
+├── docs/             # Documentation
+├── Dockerfile
 └── docker-compose.yml
 ```
+
+## Documentation
+
+| Guide | Description |
+|-------|-------------|
+| [Getting Started](docs/getting-started.md) | Build, run, and first queries |
+| [SQL Reference](docs/sql-reference.md) | Complete SQL syntax and features |
+| [Vector Search](docs/vector-search.md) | TEXT EMBED, SIMILAR TO, model registry |
+| [Terminal UI](docs/tui.md) | Interactive database explorer |
+| [Python SDK](docs/python-sdk.md) | Python client, DB-API, LangChain, SQLAlchemy |
+| [Authentication & TLS](docs/auth.md) | User management and encryption |
+| [WAL Persistence](docs/wal.md) | Write-ahead log and snapshots |
+| [Docker](docs/docker.md) | Container deployment |
