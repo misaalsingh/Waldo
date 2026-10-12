@@ -54,6 +54,17 @@ Or use the Go SDK:
 client, _ := sdk.Connect("localhost:50051")
 ```
 
+Or the Python SDK:
+
+```python
+from waldo import WaldoClient
+
+with WaldoClient("localhost:50051") as client:
+    print(client.execute("SELECT * FROM test"))
+```
+
+See [Python SDK](python-sdk.md) for full usage.
+
 ## Verify persistence
 
 ```bash
