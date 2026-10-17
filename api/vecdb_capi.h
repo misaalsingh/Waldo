@@ -9,6 +9,7 @@ typedef void* vecdb_handle;
 
 vecdb_handle vecdb_new(void);
 char* vecdb_execute(vecdb_handle h, const char* sql);
+char* vecdb_extract_metadata(const char* sql);
 void vecdb_free_string(char* s);
 void vecdb_free(vecdb_handle h);
 
