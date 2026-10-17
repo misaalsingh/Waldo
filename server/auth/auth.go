@@ -199,3 +199,35 @@ func (s *UserStore) UnaryInterceptor() grpc.UnaryServerInterceptor {
 		return handler(ctx, req)
 	}
 }
+
+// StreamInterceptor returns a gRPC stream interceptor that enforces authentication.
+// If no users are configured, the interceptor allows all requests (first-run experience).
+func (s *UserStore) StreamInterceptor() grpc.StreamServerInterceptor {
+	return func(
+		srv interface{},
+		ss grpc.ServerStream,
+		info *grpc.StreamServerInfo,
+		handler grpc.StreamHandler,
+	) error {
+		if !s.HasUsers() {
+			return handler(srv, ss)
+		}
+
+		md, ok := metadata.FromIncomingContext(ss.Context())
+		if !ok {
+			return status.Error(codes.Unauthenticated, "authentication required")
+		}
+
+		usernames := md.Get("username")
+		passwords := md.Get("password")
+		if len(usernames) == 0 || len(passwords) == 0 {
+			return status.Error(codes.Unauthenticated, "authentication required")
+		}
+
+		if !s.Verify(usernames[0], passwords[0]) {
+			return status.Error(codes.Unauthenticated, "authentication failed")
+		}
+
+		return handler(srv, ss)
+	}
+}

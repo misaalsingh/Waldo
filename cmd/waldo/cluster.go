@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strconv"
 
+	"github.com/vecdb/vecdb/server/replication"
 	"github.com/vecdb/vecdb/server/sharding"
 )
 
@@ -28,13 +29,47 @@ func runCluster(args []string) {
 
 func runClusterInit(args []string) {
 	if len(args) < 1 {
-		fmt.Fprintln(os.Stderr, "Usage: waldo cluster init <num_shards>")
+		fmt.Fprintln(os.Stderr, "Usage: waldo cluster init <num_shards> [--role leader|follower] [--leader <address>] [--node-id <id>]")
 		os.Exit(1)
 	}
 
 	numShards, err := strconv.Atoi(args[0])
 	if err != nil || numShards < 1 {
 		fmt.Fprintln(os.Stderr, "Error: num_shards must be a positive integer")
+		os.Exit(1)
+	}
+
+	// Parse optional flags
+	role := ""
+	leaderAddr := ""
+	nodeID := ""
+	for i := 1; i < len(args); i++ {
+		switch args[i] {
+		case "--role":
+			if i+1 < len(args) {
+				i++
+				role = args[i]
+				if role != "leader" && role != "follower" {
+					fmt.Fprintln(os.Stderr, "Error: --role must be 'leader' or 'follower'")
+					os.Exit(1)
+				}
+			}
+		case "--leader":
+			if i+1 < len(args) {
+				i++
+				leaderAddr = args[i]
+			}
+		case "--node-id":
+			if i+1 < len(args) {
+				i++
+				nodeID = args[i]
+			}
+		}
+	}
+
+	// Validate follower requires --leader
+	if role == "follower" && leaderAddr == "" {
+		fmt.Fprintln(os.Stderr, "Error: follower role requires --leader <address>")
 		os.Exit(1)
 	}
 
@@ -48,8 +83,11 @@ func runClusterInit(args []string) {
 	}
 
 	cfg := &sharding.ClusterConfig{
-		NumShards: numShards,
-		ShardKeys: make(map[string]string),
+		NumShards:     numShards,
+		ShardKeys:     make(map[string]string),
+		Role:          role,
+		LeaderAddress: leaderAddr,
+		NodeID:        nodeID,
 	}
 
 	if err := sharding.SaveClusterConfig(configPath, cfg); err != nil {
@@ -67,9 +105,16 @@ func runClusterInit(args []string) {
 		}
 	}
 
-	fmt.Printf("Cluster initialized with %d shard(s)\n", numShards)
+	roleDisplay := "leader"
+	if role != "" {
+		roleDisplay = role
+	}
+	fmt.Printf("Cluster initialized with %d shard(s), role=%s\n", numShards, roleDisplay)
 	fmt.Printf("Config: %s\n", configPath)
 	fmt.Printf("Data:   %s/shard{0..%d}/\n", dataDir, numShards-1)
+	if role == "follower" {
+		fmt.Printf("Leader: %s\n", leaderAddr)
+	}
 }
 
 func runClusterStatus() {
@@ -87,7 +132,17 @@ func runClusterStatus() {
 
 	dataDir := filepath.Join(waldoDir(), "data")
 
-	fmt.Printf("Cluster: %d shard(s)\n", cfg.NumShards)
+	roleDisplay := "leader"
+	if cfg.Role != "" {
+		roleDisplay = cfg.Role
+	}
+	fmt.Printf("Cluster: %d shard(s), role=%s\n", cfg.NumShards, roleDisplay)
+	if cfg.NodeID != "" {
+		fmt.Printf("Node ID: %s\n", cfg.NodeID)
+	}
+	if cfg.IsFollower() && cfg.LeaderAddress != "" {
+		fmt.Printf("Leader:  %s\n", cfg.LeaderAddress)
+	}
 	if len(cfg.ShardKeys) > 0 {
 		fmt.Println("Shard key overrides:")
 		for table, col := range cfg.ShardKeys {
@@ -96,22 +151,24 @@ func runClusterStatus() {
 	}
 	fmt.Println()
 
-	fmt.Printf("%-8s %-10s %-12s %s\n", "SHARD", "STATUS", "WAL SIZE", "SNAPSHOTS")
-	fmt.Printf("%-8s %-10s %-12s %s\n", "-----", "------", "--------", "---------")
+	fmt.Printf("%-8s %-10s %-12s %-10s %s\n", "SHARD", "STATUS", "WAL SIZE", "LAST_SEQ", "SNAPSHOTS")
+	fmt.Printf("%-8s %-10s %-12s %-10s %s\n", "-----", "------", "--------", "--------", "---------")
 
 	for i := 0; i < cfg.NumShards; i++ {
 		shardDir := filepath.Join(dataDir, fmt.Sprintf("shard%d", i))
 		status := "ready"
 		walSize := "-"
 		snapCount := 0
+		lastSeq := uint64(0)
 
 		if _, err := os.Stat(shardDir); os.IsNotExist(err) {
 			status = "missing"
 		} else {
-			// Check WAL size
+			// Check WAL size and last sequence
 			walPath := filepath.Join(shardDir, "wal.log")
 			if info, err := os.Stat(walPath); err == nil {
 				walSize = formatBytes(info.Size())
+				lastSeq = replication.LastSequenceFromFile(walPath)
 			}
 
 			// Count snapshots
@@ -125,7 +182,7 @@ func runClusterStatus() {
 			}
 		}
 
-		fmt.Printf("%-8d %-10s %-12s %d\n", i, status, walSize, snapCount)
+		fmt.Printf("%-8d %-10s %-12s %-10d %d\n", i, status, walSize, lastSeq, snapCount)
 	}
 }
 

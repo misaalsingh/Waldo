@@ -10,8 +10,21 @@ import (
 
 // ClusterConfig holds sharding configuration loaded from cluster.yaml.
 type ClusterConfig struct {
-	NumShards int               `yaml:"num_shards"`
-	ShardKeys map[string]string `yaml:"shard_keys"` // table → shard key column override
+	NumShards     int               `yaml:"num_shards"`
+	ShardKeys     map[string]string `yaml:"shard_keys"`      // table → shard key column override
+	Role          string            `yaml:"role"`             // "leader" (default) or "follower"
+	LeaderAddress string            `yaml:"leader_address"`   // gRPC address of leader (follower only)
+	NodeID        string            `yaml:"node_id"`          // unique node identifier
+}
+
+// IsFollower returns true if this node is configured as a follower.
+func (c *ClusterConfig) IsFollower() bool {
+	return c.Role == "follower"
+}
+
+// IsLeader returns true if this node is configured as a leader (or has no role set).
+func (c *ClusterConfig) IsLeader() bool {
+	return c.Role == "" || c.Role == "leader"
 }
 
 // LoadClusterConfig reads and parses a cluster.yaml file.

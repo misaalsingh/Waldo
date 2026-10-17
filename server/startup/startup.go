@@ -15,7 +15,9 @@ import (
 	"github.com/vecdb/vecdb/server/embedding"
 	"github.com/vecdb/vecdb/server/engine"
 	"github.com/vecdb/vecdb/server/importer"
+	"github.com/vecdb/vecdb/server/replication"
 	"github.com/vecdb/vecdb/server/rewriter"
+	"github.com/vecdb/vecdb/server/router"
 	"github.com/vecdb/vecdb/server/sharding"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
@@ -26,6 +28,8 @@ type vecdbServer struct {
 	eng      sharding.Executor
 	rw       *rewriter.Rewriter
 	registry *embedding.Registry
+	readOnly bool                       // true if follower
+	walHook  func(shardID int, sql string) error // replaces direct AppendWAL
 }
 
 func (s *vecdbServer) Execute(ctx context.Context, req *proto.QueryRequest) (*proto.QueryResponse, error) {
@@ -72,6 +76,14 @@ func (s *vecdbServer) Execute(ctx context.Context, req *proto.QueryRequest) (*pr
 		}
 	}
 
+	// Reject writes on follower nodes
+	if s.readOnly && isMutating(sql) {
+		return &proto.QueryResponse{
+			Result:  "Error: this node is a read-only follower",
+			IsError: true,
+		}, nil
+	}
+
 	result, isError := s.eng.Execute(sql)
 
 	// Log successful mutations to WAL and track view DDLs
@@ -79,6 +91,12 @@ func (s *vecdbServer) Execute(ctx context.Context, req *proto.QueryRequest) (*pr
 		if s.eng.IsInTransaction() {
 			// Buffer WAL during transaction — flush happens on COMMIT
 			s.eng.BufferWAL(sql)
+		} else if s.walHook != nil {
+			// Use walHook for WAL writing (handles sequencing on leader)
+			shardID := s.resolveShardID(sql)
+			if err := s.walHook(shardID, sql); err != nil {
+				fmt.Fprintf(os.Stderr, "WAL write error: %v\n", err)
+			}
 		} else {
 			if err := s.eng.AppendWAL(sql); err != nil {
 				fmt.Fprintf(os.Stderr, "WAL write error: %v\n", err)
@@ -98,6 +116,37 @@ func (s *vecdbServer) Execute(ctx context.Context, req *proto.QueryRequest) (*pr
 		Result:  result,
 		IsError: isError,
 	}, nil
+}
+
+// resolveShardID determines which shard a SQL statement targets.
+// Returns 0 for single-engine mode or if shard can't be determined.
+func (s *vecdbServer) resolveShardID(sql string) int {
+	se, ok := s.eng.(*sharding.ShardedEngine)
+	if !ok {
+		return 0 // single-engine mode
+	}
+
+	meta, err := router.Extract(sql)
+	if err != nil {
+		return 0
+	}
+
+	if meta.Op == router.DDL {
+		return -1 // DDL broadcasts to all shards
+	}
+
+	if len(meta.Tables) > 0 {
+		table := meta.Tables[0]
+		// Use the ShardedEngine's shard key resolution
+		for col, val := range meta.EqualityBindings {
+			_ = col
+			idx := sharding.ShardFor(val, se.NumShards())
+			return idx
+		}
+		_ = table
+	}
+
+	return 0
 }
 
 func (s *vecdbServer) handleSnapshot() (*proto.QueryResponse, error) {
@@ -239,12 +288,16 @@ func StartServer(cfg Config) error {
 	}
 
 	var exec sharding.Executor
+	var leader *replication.Leader
+	var follower *replication.Follower
+	var clusterCfg *sharding.ClusterConfig
 
 	// Check for cluster mode
 	clusterMode := false
 	if cfg.ClusterConfigPath != "" {
 		if _, statErr := os.Stat(cfg.ClusterConfigPath); statErr == nil {
-			clusterCfg, loadErr := sharding.LoadClusterConfig(cfg.ClusterConfigPath)
+			var loadErr error
+			clusterCfg, loadErr = sharding.LoadClusterConfig(cfg.ClusterConfigPath)
 			if loadErr != nil {
 				return fmt.Errorf("load cluster config: %w", loadErr)
 			}
@@ -259,7 +312,10 @@ func StartServer(cfg Config) error {
 			}
 			exec = se
 			clusterMode = true
-			fmt.Printf("cluster: %d shard(s)\n", clusterCfg.NumShards)
+			fmt.Printf("cluster: %d shard(s), role=%s\n", clusterCfg.NumShards, clusterCfg.Role)
+			if clusterCfg.NodeID != "" {
+				fmt.Printf("  node_id: %s\n", clusterCfg.NodeID)
+			}
 			if len(clusterCfg.ShardKeys) > 0 {
 				for table, col := range clusterCfg.ShardKeys {
 					fmt.Printf("  shard key: %s → %s\n", table, col)
@@ -274,6 +330,15 @@ func StartServer(cfg Config) error {
 			if interval > 0 {
 				se.SetSnapshotInterval(interval)
 				fmt.Printf("snapshot: auto every %d mutations (per shard)\n", interval)
+			}
+
+			// Set up leader or follower
+			if clusterCfg.IsLeader() {
+				leader = replication.NewLeader()
+				walPaths := se.ShardWALPaths()
+				for shardID, walPath := range walPaths {
+					leader.RegisterShard(shardID, walPath)
+				}
 			}
 		}
 	}
@@ -338,6 +403,40 @@ func StartServer(cfg Config) error {
 		fmt.Println("embedding: disabled (use 'waldo model register' or set VECDB_OPENAI_API_KEY)")
 	}
 
+	// Build vecdbServer
+	server := &vecdbServer{eng: exec, rw: rw, registry: registry}
+
+	// Wire walHook based on mode
+	if leader != nil {
+		// Leader mode: sequence, broadcast, then write sequenced line to disk
+		server.walHook = func(shardID int, sql string) error {
+			if shardID == -1 {
+				// DDL: broadcast to all shards, write sequenced line to each
+				se := exec.(*sharding.ShardedEngine)
+				walPaths := se.ShardWALPaths()
+				for sid := range walPaths {
+					formattedLine, _, err := leader.SequenceAndBroadcast(sid, sql)
+					if err != nil {
+						return err
+					}
+					if err := se.ShardAppendWALRaw(sid, formattedLine); err != nil {
+						return err
+					}
+				}
+				return nil
+			}
+			formattedLine, _, err := leader.SequenceAndBroadcast(shardID, sql)
+			if err != nil {
+				return err
+			}
+			return exec.AppendWALRaw(formattedLine)
+		}
+	} else if clusterCfg != nil && clusterCfg.IsFollower() {
+		// Follower mode: writes are rejected before reaching walHook (readOnly=true)
+		server.readOnly = true
+		server.walHook = nil
+	}
+
 	var opts []grpc.ServerOption
 	if cfg.TLSCertPath != "" && cfg.TLSKeyPath != "" {
 		creds, err := credentials.NewServerTLSFromFile(cfg.TLSCertPath, cfg.TLSKeyPath)
@@ -355,6 +454,7 @@ func StartServer(cfg Config) error {
 			users, _ := cfg.UserStore.ListUsers()
 			fmt.Printf("auth: enabled (%d user(s))\n", len(users))
 			opts = append(opts, grpc.UnaryInterceptor(cfg.UserStore.UnaryInterceptor()))
+			opts = append(opts, grpc.StreamInterceptor(cfg.UserStore.StreamInterceptor()))
 		} else {
 			fmt.Println("auth: disabled (no users configured)")
 		}
@@ -363,13 +463,25 @@ func StartServer(cfg Config) error {
 	}
 
 	srv := grpc.NewServer(opts...)
-	proto.RegisterVecDBServer(srv, &vecdbServer{eng: exec, rw: rw, registry: registry})
+	proto.RegisterVecDBServer(srv, server)
+
+	// Register Replication service if leader
+	if leader != nil {
+		replication.RegisterReplicationService(srv, leader)
+		fmt.Println("replication: leader service registered")
+	}
 
 	go func() {
 		sigCh := make(chan os.Signal, 1)
 		signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
 		<-sigCh
 		fmt.Println("\nshutting down...")
+
+		// Stop follower if running
+		if follower != nil {
+			follower.Stop()
+		}
+
 		// Create shutdown snapshot before stopping
 		if cfg.DataDir != "" {
 			info, err := exec.SnapshotAndCompact()
@@ -381,6 +493,26 @@ func StartServer(cfg Config) error {
 		}
 		srv.GracefulStop()
 	}()
+
+	// Start follower streaming after server is set up (but before Serve blocks)
+	if clusterCfg != nil && clusterCfg.IsFollower() && clusterCfg.LeaderAddress != "" {
+		se, ok := exec.(*sharding.ShardedEngine)
+		if !ok {
+			return fmt.Errorf("follower mode requires sharded engine")
+		}
+
+		// Collect last sequences from each shard's WAL
+		lastSeqs := make(map[int]uint64)
+		for i := 0; i < clusterCfg.NumShards; i++ {
+			lastSeqs[i] = se.ShardLastSequence(i)
+		}
+
+		follower = replication.NewFollower(clusterCfg.LeaderAddress, exec, clusterCfg.NumShards, lastSeqs)
+		if err := follower.Start(context.Background()); err != nil {
+			fmt.Fprintf(os.Stderr, "follower start error: %v\n", err)
+			// Don't fail — server can still serve cached reads
+		}
+	}
 
 	fmt.Printf("vecdb server listening on :%s\n", cfg.Port)
 	if err := srv.Serve(lis); err != nil {

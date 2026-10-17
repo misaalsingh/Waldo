@@ -337,6 +337,89 @@ func (se *ShardedEngine) AppendWAL(sql string) error {
 	}
 }
 
+// AppendWALRaw writes a pre-formatted WAL line to the appropriate shard.
+// The line is routed by parsing its SQL portion.
+func (se *ShardedEngine) AppendWALRaw(line string) error {
+	// Extract the SQL from the sequenced line for routing
+	sql := line
+	if idx := strings.IndexByte(line, ' '); idx > 0 {
+		// Try to parse as sequenced: "<seq> <sql>"
+		prefix := line[:idx]
+		isSeq := true
+		for _, c := range prefix {
+			if c < '0' || c > '9' {
+				isSeq = false
+				break
+			}
+		}
+		if isSeq {
+			sql = line[idx+1:]
+		}
+	}
+
+	meta, err := router.Extract(sql)
+	if err != nil {
+		return se.shards[0].AppendWALRaw(line)
+	}
+
+	switch meta.Op {
+	case router.DDL:
+		for _, shard := range se.shards {
+			if err := shard.AppendWALRaw(line); err != nil {
+				return err
+			}
+		}
+		return nil
+
+	case router.WRITE:
+		if len(meta.Tables) > 0 {
+			table := meta.Tables[0]
+			shardKey := se.shardKeyFor(table)
+			if shardKey != "" {
+				if keyValue, found := meta.EqualityBindings[shardKey]; found {
+					idx := ShardFor(keyValue, se.numShards)
+					return se.shards[idx].AppendWALRaw(line)
+				}
+			}
+		}
+		// Can't determine shard — append to all
+		for _, shard := range se.shards {
+			if err := shard.AppendWALRaw(line); err != nil {
+				return err
+			}
+		}
+		return nil
+
+	default:
+		return nil
+	}
+}
+
+// ShardAppendWALRaw writes a pre-formatted WAL line directly to a specific shard.
+func (se *ShardedEngine) ShardAppendWALRaw(shardID int, line string) error {
+	if shardID < 0 || shardID >= len(se.shards) {
+		return fmt.Errorf("shard %d out of range", shardID)
+	}
+	return se.shards[shardID].AppendWALRaw(line)
+}
+
+// ShardWALPaths returns a map of shard index → WAL file path.
+func (se *ShardedEngine) ShardWALPaths() map[int]string {
+	paths := make(map[int]string, se.numShards)
+	for i, shard := range se.shards {
+		paths[i] = shard.WALPath()
+	}
+	return paths
+}
+
+// ShardLastSequence returns the last WAL sequence number for a shard.
+func (se *ShardedEngine) ShardLastSequence(shardID int) uint64 {
+	if shardID < 0 || shardID >= len(se.shards) {
+		return 0
+	}
+	return se.shards[shardID].LastSequence()
+}
+
 // Close shuts down all shard engines.
 func (se *ShardedEngine) Close() {
 	for _, shard := range se.shards {

@@ -9,6 +9,7 @@ type Executor interface {
 	IsInTransaction() bool
 	BufferWAL(sql string)
 	AppendWAL(sql string) error
+	AppendWALRaw(line string) error // write pre-formatted WAL line (for replication)
 	Close()
 
 	// Snapshot support
