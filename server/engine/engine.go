@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -33,6 +34,9 @@ type Engine struct {
 	snapshotInterval int64             // auto-snapshot after this many mutations (0 = disabled)
 	dataDir          string            // parent dir for snapshots/ and wal.log
 	maxSnapshots     int               // max snapshots to keep (default 5)
+
+	// Replication support (Phase 31)
+	lastSequence uint64 // highest WAL sequence number seen during replay
 
 	// Transaction support (Phase 26)
 	txnActive bool
@@ -97,6 +101,7 @@ func NewWithWAL(walPath string) (*Engine, error) {
 }
 
 // replayFile replays SQL statements from a file (snapshot or WAL).
+// Handles both sequenced format ("42 INSERT INTO ...") and old format (raw SQL).
 // Returns the count of successfully replayed statements and skipped lines.
 func (e *Engine) replayFile(path, label string) (int, int) {
 	f, err := os.Open(path)
@@ -120,26 +125,49 @@ func (e *Engine) replayFile(path, label string) (int, int) {
 			continue
 		}
 
-		csql := C.CString(line)
+		// Parse sequenced WAL format: "<seq> <sql>"
+		sql := line
+		if seq, sqlPart := parseSequencedLine(line); sqlPart != "" {
+			sql = sqlPart
+			if seq > e.lastSequence {
+				e.lastSequence = seq
+			}
+		}
+
+		csql := C.CString(sql)
 		cresult := C.vecdb_execute(e.handle, csql)
 		result := C.GoString(cresult)
 		C.vecdb_free_string(cresult)
 		C.free(unsafe.Pointer(csql))
 
 		if len(result) >= 6 && result[:6] == "Error:" {
-			fmt.Printf("%s replay warning: %s\n  statement: %s\n", label, result, line)
+			fmt.Printf("%s replay warning: %s\n  statement: %s\n", label, result, sql)
 			skipped++
 			continue
 		}
 
 		// Track view DDLs during replay
-		e.trackViewFromSQL(line)
+		e.trackViewFromSQL(sql)
 		count++
 	}
 	if err := scanner.Err(); err != nil {
 		fmt.Printf("%s: error reading %s: %v\n", label, path, err)
 	}
 	return count, skipped
+}
+
+// parseSequencedLine tries to parse a line as "<uint64> <sql>".
+// Returns (sequence, sql) if the line is sequenced, or (0, "") if not.
+func parseSequencedLine(line string) (uint64, string) {
+	idx := strings.IndexByte(line, ' ')
+	if idx < 1 {
+		return 0, ""
+	}
+	seq, err := strconv.ParseUint(line[:idx], 10, 64)
+	if err != nil {
+		return 0, ""
+	}
+	return seq, line[idx+1:]
 }
 
 // AppendWAL writes a SQL statement to the WAL file.
@@ -151,6 +179,28 @@ func (e *Engine) AppendWAL(sql string) error {
 		return err
 	}
 	return e.walFile.Sync()
+}
+
+// AppendWALRaw writes a pre-formatted line (e.g. sequenced) directly to the WAL file.
+// Used by followers receiving sequenced entries from the leader.
+func (e *Engine) AppendWALRaw(line string) error {
+	if e.walFile == nil {
+		return nil
+	}
+	if _, err := e.walFile.WriteString(line + "\n"); err != nil {
+		return err
+	}
+	return e.walFile.Sync()
+}
+
+// LastSequence returns the highest WAL sequence number seen during replay.
+func (e *Engine) LastSequence() uint64 {
+	return e.lastSequence
+}
+
+// WALPath returns the path to this engine's WAL file.
+func (e *Engine) WALPath() string {
+	return e.walPath
 }
 
 // isReadOnly checks if the SQL statement is a read-only query.

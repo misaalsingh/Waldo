@@ -8,6 +8,11 @@ service VecDB {
     rpc Execute(QueryRequest) returns (QueryResponse);
 }
 
+service Replication {
+    rpc StreamWAL(StreamWALRequest) returns (stream WALEntry);
+    rpc GetReplicationStatus(ReplicationStatusRequest) returns (ReplicationStatusResponse);
+}
+
 message QueryRequest {
     string sql = 1;
 }
@@ -15,4 +20,27 @@ message QueryRequest {
 message QueryResponse {
     string result = 1;
     bool is_error = 2;
+}
+
+message StreamWALRequest {
+    uint64 from_sequence = 1;  // exclusive: stream entries AFTER this sequence
+    int32 shard_id = 2;       // which shard (-1 for single-engine)
+}
+
+message WALEntry {
+    uint64 sequence = 1;
+    string sql = 2;            // WAL statement (used now)
+    string op_type = 3;        // "WRITE", "DDL", etc. (from router.Extract)
+    string table = 4;          // primary target table
+    bytes payload = 5;         // reserved for future CDC data
+    int64 timestamp_unix = 6;  // when leader executed it (unix ms)
+}
+
+message ReplicationStatusRequest {
+    int32 shard_id = 1;
+}
+
+message ReplicationStatusResponse {
+    uint64 latest_sequence = 1;
+    int32 num_followers = 2;
 }

@@ -29,6 +29,8 @@ func main() {
 		runModel(args)
 	case "import":
 		runImport(args)
+	case "cluster":
+		runCluster(args)
 	case "build":
 		runBuild()
 	case "version":
@@ -63,6 +65,8 @@ Commands:
   model list                  List all registered models
   model default <name>        Set the default embedding model
   import <file> [flags]       Import CSV/JSON data into a table
+  cluster init <num_shards>   Initialize a sharded cluster
+  cluster status              Show cluster shard status
   build                       Build the C++ engine (cmake --build build)
   version                     Print version information
 
