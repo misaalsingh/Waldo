@@ -37,14 +37,17 @@ func main() {
 	tlsCert := os.Getenv("VECDB_TLS_CERT")
 	tlsKey := os.Getenv("VECDB_TLS_KEY")
 
+	clusterConfig := os.Getenv("WALDO_CLUSTER_CONFIG")
+
 	cfg := startup.Config{
-		Port:             port,
-		APIKey:           apiKey,
-		DataDir:          dataDir,
-		ModelsPath:       modelsPath,
-		SnapshotInterval: snapshotInterval,
-		TLSCertPath:      tlsCert,
-		TLSKeyPath:       tlsKey,
+		Port:              port,
+		APIKey:            apiKey,
+		DataDir:           dataDir,
+		ModelsPath:        modelsPath,
+		SnapshotInterval:  snapshotInterval,
+		TLSCertPath:       tlsCert,
+		TLSKeyPath:        tlsKey,
+		ClusterConfigPath: clusterConfig,
 	}
 
 	// If launched by waldo, a user store path is provided

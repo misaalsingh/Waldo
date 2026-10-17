@@ -16,13 +16,14 @@ import (
 	"github.com/vecdb/vecdb/server/engine"
 	"github.com/vecdb/vecdb/server/importer"
 	"github.com/vecdb/vecdb/server/rewriter"
+	"github.com/vecdb/vecdb/server/sharding"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
 )
 
 type vecdbServer struct {
 	proto.UnimplementedVecDBServer
-	eng      *engine.Engine
+	eng      sharding.Executor
 	rw       *rewriter.Rewriter
 	registry *embedding.Registry
 }
@@ -214,14 +215,15 @@ func isMutating(sql string) bool {
 
 // Config holds configuration for starting the VecDB server.
 type Config struct {
-	Port             string
-	APIKey           string
-	UserStore        *auth.UserStore
-	DataDir          string
-	ModelsPath       string
-	SnapshotInterval int64 // auto-snapshot after N mutations (0 = disabled, default 1000)
-	TLSCertPath      string
-	TLSKeyPath       string
+	Port              string
+	APIKey            string
+	UserStore         *auth.UserStore
+	DataDir           string
+	ModelsPath        string
+	SnapshotInterval  int64 // auto-snapshot after N mutations (0 = disabled, default 1000)
+	TLSCertPath       string
+	TLSKeyPath        string
+	ClusterConfigPath string // path to cluster.yaml (empty = single-engine mode)
 }
 
 // StartServer starts the gRPC server with the given configuration.
@@ -236,31 +238,75 @@ func StartServer(cfg Config) error {
 		return fmt.Errorf("failed to listen: %w", err)
 	}
 
-	var eng *engine.Engine
-	if cfg.DataDir != "" {
-		if err := os.MkdirAll(cfg.DataDir, 0700); err != nil {
-			return fmt.Errorf("create data dir: %w", err)
+	var exec sharding.Executor
+
+	// Check for cluster mode
+	clusterMode := false
+	if cfg.ClusterConfigPath != "" {
+		if _, statErr := os.Stat(cfg.ClusterConfigPath); statErr == nil {
+			clusterCfg, loadErr := sharding.LoadClusterConfig(cfg.ClusterConfigPath)
+			if loadErr != nil {
+				return fmt.Errorf("load cluster config: %w", loadErr)
+			}
+
+			if err := os.MkdirAll(cfg.DataDir, 0700); err != nil {
+				return fmt.Errorf("create data dir: %w", err)
+			}
+
+			se, seErr := sharding.NewShardedEngine(clusterCfg, cfg.DataDir)
+			if seErr != nil {
+				return fmt.Errorf("init sharded engine: %w", seErr)
+			}
+			exec = se
+			clusterMode = true
+			fmt.Printf("cluster: %d shard(s)\n", clusterCfg.NumShards)
+			if len(clusterCfg.ShardKeys) > 0 {
+				for table, col := range clusterCfg.ShardKeys {
+					fmt.Printf("  shard key: %s → %s\n", table, col)
+				}
+			}
+
+			// Configure auto-snapshot interval on all shards
+			interval := cfg.SnapshotInterval
+			if interval == 0 {
+				interval = 1000
+			}
+			if interval > 0 {
+				se.SetSnapshotInterval(interval)
+				fmt.Printf("snapshot: auto every %d mutations (per shard)\n", interval)
+			}
 		}
-		walPath := filepath.Join(cfg.DataDir, "wal.log")
-		fmt.Printf("WAL: %s\n", walPath)
-		var walErr error
-		eng, walErr = engine.NewWithWAL(walPath)
-		if walErr != nil {
-			return fmt.Errorf("init WAL: %w", walErr)
-		}
-		// Configure auto-snapshot interval
-		interval := cfg.SnapshotInterval
-		if interval == 0 {
-			interval = 1000 // default
-		}
-		if interval > 0 {
-			eng.SetSnapshotInterval(interval)
-			fmt.Printf("snapshot: auto every %d mutations\n", interval)
-		}
-	} else {
-		eng = engine.New()
 	}
-	defer eng.Close()
+
+	// Single-engine mode (no cluster config or file doesn't exist)
+	if !clusterMode {
+		var eng *engine.Engine
+		if cfg.DataDir != "" {
+			if err := os.MkdirAll(cfg.DataDir, 0700); err != nil {
+				return fmt.Errorf("create data dir: %w", err)
+			}
+			walPath := filepath.Join(cfg.DataDir, "wal.log")
+			fmt.Printf("WAL: %s\n", walPath)
+			var walErr error
+			eng, walErr = engine.NewWithWAL(walPath)
+			if walErr != nil {
+				return fmt.Errorf("init WAL: %w", walErr)
+			}
+			// Configure auto-snapshot interval
+			interval := cfg.SnapshotInterval
+			if interval == 0 {
+				interval = 1000 // default
+			}
+			if interval > 0 {
+				eng.SetSnapshotInterval(interval)
+				fmt.Printf("snapshot: auto every %d mutations\n", interval)
+			}
+		} else {
+			eng = engine.New()
+		}
+		exec = eng
+	}
+	defer exec.Close()
 
 	var rw *rewriter.Rewriter
 	var registry *embedding.Registry
@@ -317,7 +363,7 @@ func StartServer(cfg Config) error {
 	}
 
 	srv := grpc.NewServer(opts...)
-	proto.RegisterVecDBServer(srv, &vecdbServer{eng: eng, rw: rw, registry: registry})
+	proto.RegisterVecDBServer(srv, &vecdbServer{eng: exec, rw: rw, registry: registry})
 
 	go func() {
 		sigCh := make(chan os.Signal, 1)
@@ -326,7 +372,7 @@ func StartServer(cfg Config) error {
 		fmt.Println("\nshutting down...")
 		// Create shutdown snapshot before stopping
 		if cfg.DataDir != "" {
-			info, err := eng.SnapshotAndCompact()
+			info, err := exec.SnapshotAndCompact()
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "shutdown snapshot error: %v\n", err)
 			} else {
