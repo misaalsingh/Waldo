@@ -14,6 +14,21 @@ struct QueryMetadata {
     std::map<std::string, std::string> equality_bindings;  // col -> value
     bool is_mutating = false;
     std::string error;  // empty if no parse error
+
+    // Phase 33: cross-shard query support
+    std::string order_by_column;
+    bool order_by_desc = false;
+    int limit = -1;  // -1 = no limit
+    std::vector<std::string> group_by_columns;
+    bool has_aggregates = false;
+    bool has_joins = false;
+
+    struct AggInfo {
+        std::string func;    // "COUNT", "SUM", "AVG", "MIN", "MAX", or "" for non-agg
+        std::string column;  // "*" or column name
+        bool distinct = false;
+    };
+    std::vector<AggInfo> aggregates;  // one per SELECT expr
 };
 
 // Recursively walk a WhereExpr tree and collect leaf conditions where op == "="
@@ -71,6 +86,28 @@ inline QueryMetadata extract_metadata(const std::string& sql) {
 
             if (stmt.where_expr.has_value()) {
                 walk_where_equality(stmt.where_expr.value(), meta.equality_bindings);
+            }
+
+            // Phase 33: populate cross-shard query fields
+            meta.order_by_column = stmt.order_by_column;
+            meta.order_by_desc = stmt.order_by_desc;
+            meta.limit = stmt.limit;
+            meta.group_by_columns = stmt.group_by_columns;
+            meta.has_aggregates = stmt.has_aggregates;
+            meta.has_joins = !stmt.joins.empty();
+
+            for (const auto& expr : stmt.select_exprs) {
+                QueryMetadata::AggInfo info;
+                if (expr.kind == SelectExprItem::Kind::AGGREGATE) {
+                    info.func = expr.aggregate.func;
+                    info.column = expr.aggregate.column;
+                    info.distinct = expr.aggregate.distinct;
+                } else {
+                    info.func = "";
+                    info.column = expr.display_name;
+                    info.distinct = false;
+                }
+                meta.aggregates.push_back(info);
             }
 
         } else if (stmt_type == "INSERT") {

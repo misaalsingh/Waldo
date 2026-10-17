@@ -29,6 +29,8 @@ type Coordinator struct {
 	shardLeaders    map[int]string     // shardID -> leader address
 	shardReplicas   map[int][]string   // shardID -> all replica addresses (leader + followers)
 	replicaCounters map[int]*atomic.Uint64 // shardID -> round-robin counter
+
+	health *HealthMonitor // background health monitor
 }
 
 // NewCoordinator creates a Coordinator from config. It connects to all nodes
@@ -58,6 +60,10 @@ func NewCoordinator(cfg *CoordinatorConfig) (*Coordinator, error) {
 
 	// Learn existing table schemas from shard 0 leader
 	c.learnSchema()
+
+	// Start health monitor
+	c.health = NewHealthMonitor(pool, cfg, c.shardLeaders)
+	c.health.Start(context.Background())
 
 	return c, nil
 }
@@ -273,12 +279,27 @@ func (c *Coordinator) executeRead(ctx context.Context, sql string, meta router.Q
 		}
 	}
 
+	// Cross-shard JOIN detection: if scatter-gathering with multiple tables, reject
+	if len(meta.Tables) > 1 {
+		return &proto.QueryResponse{
+			Result:  "Error: cross-shard JOIN not supported. Filter both tables by the same shard key, or query a single shard.",
+			IsError: true,
+		}, nil
+	}
+
 	// Scatter-gather: query one replica per shard in parallel, merge results
-	return c.scatterGather(ctx, sql)
+	return c.scatterGather(ctx, sql, meta)
 }
 
 // scatterGather executes a query on one replica per shard and merges the results.
-func (c *Coordinator) scatterGather(ctx context.Context, sql string) (*proto.QueryResponse, error) {
+func (c *Coordinator) scatterGather(ctx context.Context, sql string, meta router.QueryMetadata) (*proto.QueryResponse, error) {
+	// AVG rewrite: replace AVG(col) with SUM(col), COUNT(col) for correct cross-shard aggregation
+	avgRewrite := sharding.RewriteAVGQuery(sql, meta)
+	execSQL := sql
+	if avgRewrite != nil {
+		execSQL = avgRewrite.RewrittenSQL
+	}
+
 	results := make([]string, c.numShards)
 	errors := make([]error, c.numShards)
 	isErrors := make([]bool, c.numShards)
@@ -295,7 +316,7 @@ func (c *Coordinator) scatterGather(ctx context.Context, sql string) (*proto.Que
 				return
 			}
 
-			resp, err := client.Execute(ctx, &proto.QueryRequest{Sql: sql})
+			resp, err := client.Execute(ctx, &proto.QueryRequest{Sql: execSQL})
 			if err != nil {
 				errors[shardID] = err
 				return
@@ -322,7 +343,13 @@ func (c *Coordinator) scatterGather(ctx context.Context, sql string) (*proto.Que
 		}
 	}
 
-	merged := sharding.MergeResults(results)
+	// If AVG was rewritten, use specialized merge
+	if avgRewrite != nil {
+		merged := sharding.MergeAVGResults(results, avgRewrite, meta)
+		return &proto.QueryResponse{Result: merged}, nil
+	}
+
+	merged := sharding.MergeResultsWithMeta(results, meta)
 	return &proto.QueryResponse{Result: merged}, nil
 }
 
@@ -369,7 +396,20 @@ func (c *Coordinator) forwardToReplica(ctx context.Context, shardID int, sql str
 }
 
 // nextReplica returns the next replica address for a shard using round-robin.
+// Prefers health-aware routing when the health monitor has data; falls back to
+// the static replica list otherwise.
 func (c *Coordinator) nextReplica(shardID int) string {
+	// Try health-aware routing first
+	if c.health != nil && c.health.HasData() {
+		healthy := c.health.GetHealthyReplicas(shardID)
+		if len(healthy) > 0 {
+			counter := c.replicaCounters[shardID]
+			idx := counter.Add(1) - 1
+			return healthy[idx%uint64(len(healthy))]
+		}
+	}
+
+	// Fall back to static list
 	replicas := c.shardReplicas[shardID]
 	if len(replicas) == 0 {
 		return ""
@@ -389,6 +429,14 @@ func (c *Coordinator) shardKeyFor(table string) string {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	return c.tableKeys[table]
+}
+
+// GetClusterHealth returns the combined health view from the monitor.
+func (c *Coordinator) GetClusterHealth() []NodeHealthState {
+	if c.health == nil {
+		return nil
+	}
+	return c.health.GetAllNodeHealth()
 }
 
 // Close shuts down the coordinator and closes all connections.

@@ -234,29 +234,109 @@ func runCoordinatorStatus() {
 	}
 	fmt.Println()
 
-	fmt.Printf("%-25s %-10s %-12s %s\n", "ADDRESS", "ROLE", "SHARDS", "STATUS")
-	fmt.Printf("%-25s %-10s %-12s %s\n", "-------", "----", "------", "------")
+	// Try to get health data from leaders via GetClusterHealth RPC
+	healthData := fetchClusterHealth(cfg)
 
-	for _, node := range cfg.Nodes {
-		status := "unknown"
+	if len(healthData.nodes) > 0 {
+		// Enhanced display with health data
+		fmt.Printf("%-15s %-25s %-10s %-10s %-12s %s\n", "NODE ID", "ADDRESS", "ROLE", "STATUS", "SHARDS", "LAG")
+		fmt.Printf("%-15s %-25s %-10s %-10s %-12s %s\n", "-------", "-------", "----", "------", "------", "---")
 
-		// Try connecting to the node to check connectivity
-		conn, err := grpc.NewClient(node.Address, grpc.WithTransportCredentials(insecure.NewCredentials()))
-		if err == nil {
-			client := proto.NewVecDBClient(conn)
-			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-			_, execErr := client.Execute(ctx, &proto.QueryRequest{Sql: "SHOW TABLES;"})
-			cancel()
-			conn.Close()
-			if execErr == nil {
-				status = "ok"
-			} else {
-				status = "error"
+		for _, node := range healthData.nodes {
+			lag := "-"
+			if node.Role == "follower" && len(healthData.leaderSeqs) > 0 {
+				maxLag := uint64(0)
+				for sid, leaderSeq := range healthData.leaderSeqs {
+					followerSeq, ok := node.ShardSequences[sid]
+					if !ok {
+						followerSeq = 0
+					}
+					if leaderSeq > followerSeq {
+						diff := leaderSeq - followerSeq
+						if diff > maxLag {
+							maxLag = diff
+						}
+					}
+				}
+				lag = fmt.Sprintf("%d", maxLag)
 			}
-		} else {
-			status = "unreachable"
+
+			shardStr := fmt.Sprintf("%v", node.ShardIds)
+			fmt.Printf("%-15s %-25s %-10s %-10s %-12s %s\n",
+				node.NodeId, node.Address, node.Role, node.Status, shardStr, lag)
+		}
+	} else {
+		// Fallback: basic connectivity check (same as before)
+		fmt.Printf("%-25s %-10s %-12s %s\n", "ADDRESS", "ROLE", "SHARDS", "STATUS")
+		fmt.Printf("%-25s %-10s %-12s %s\n", "-------", "----", "------", "------")
+
+		for _, node := range cfg.Nodes {
+			status := "unknown"
+			conn, err := grpc.NewClient(node.Address, grpc.WithTransportCredentials(insecure.NewCredentials()))
+			if err == nil {
+				client := proto.NewVecDBClient(conn)
+				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				_, execErr := client.Execute(ctx, &proto.QueryRequest{Sql: "SHOW TABLES;"})
+				cancel()
+				conn.Close()
+				if execErr == nil {
+					status = "ok"
+				} else {
+					status = "error"
+				}
+			} else {
+				status = "unreachable"
+			}
+			fmt.Printf("%-25s %-10s %-12v %s\n", node.Address, node.Role, node.ShardIDs, status)
+		}
+	}
+}
+
+type clusterHealthData struct {
+	nodes      []*proto.NodeHealth
+	leaderSeqs map[int32]uint64
+}
+
+func fetchClusterHealth(cfg *coordinator.CoordinatorConfig) clusterHealthData {
+	result := clusterHealthData{
+		leaderSeqs: make(map[int32]uint64),
+	}
+
+	// Find leader addresses and query each for health
+	polled := make(map[string]bool)
+	for _, node := range cfg.Nodes {
+		if node.Role != "leader" || polled[node.Address] {
+			continue
+		}
+		polled[node.Address] = true
+
+		conn, err := grpc.NewClient(node.Address, grpc.WithTransportCredentials(insecure.NewCredentials()))
+		if err != nil {
+			continue
 		}
 
-		fmt.Printf("%-25s %-10s %-12v %s\n", node.Address, node.Role, node.ShardIDs, status)
+		client := proto.NewReplicationClient(conn)
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		resp, err := client.GetClusterHealth(ctx, &proto.ClusterHealthRequest{})
+		cancel()
+		conn.Close()
+
+		if err != nil {
+			continue
+		}
+
+		// Fill in leader address if empty
+		for _, n := range resp.Nodes {
+			if n.Address == "" {
+				n.Address = node.Address
+			}
+		}
+
+		result.nodes = append(result.nodes, resp.Nodes...)
+		for sid, seq := range resp.LeaderSequences {
+			result.leaderSeqs[sid] = seq
+		}
 	}
+
+	return result
 }

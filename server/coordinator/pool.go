@@ -11,16 +11,18 @@ import (
 
 // Pool manages persistent gRPC connections to all cluster nodes.
 type Pool struct {
-	mu      sync.RWMutex
-	conns   map[string]*grpc.ClientConn  // address -> connection
-	clients map[string]proto.VecDBClient // address -> client
+	mu                 sync.RWMutex
+	conns              map[string]*grpc.ClientConn          // address -> connection
+	clients            map[string]proto.VecDBClient         // address -> client
+	replicationClients map[string]proto.ReplicationClient   // address -> replication client
 }
 
 // NewPool dials all nodes and returns a connection pool.
 func NewPool(nodes []NodeConfig) (*Pool, error) {
 	p := &Pool{
-		conns:   make(map[string]*grpc.ClientConn, len(nodes)),
-		clients: make(map[string]proto.VecDBClient, len(nodes)),
+		conns:              make(map[string]*grpc.ClientConn, len(nodes)),
+		clients:            make(map[string]proto.VecDBClient, len(nodes)),
+		replicationClients: make(map[string]proto.ReplicationClient, len(nodes)),
 	}
 
 	for _, node := range nodes {
@@ -39,6 +41,7 @@ func NewPool(nodes []NodeConfig) (*Pool, error) {
 
 		p.conns[node.Address] = conn
 		p.clients[node.Address] = proto.NewVecDBClient(conn)
+		p.replicationClients[node.Address] = proto.NewReplicationClient(conn)
 	}
 
 	return p, nil
@@ -49,6 +52,13 @@ func (p *Pool) Client(address string) proto.VecDBClient {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 	return p.clients[address]
+}
+
+// ReplicationClient returns the ReplicationClient for the given address.
+func (p *Pool) ReplicationClient(address string) proto.ReplicationClient {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.replicationClients[address]
 }
 
 // Close closes all connections.

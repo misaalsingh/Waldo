@@ -74,6 +74,50 @@ char* vecdb_extract_metadata(const char* sql) {
         }
         json += "},\"is_mutating\":";
         json += meta.is_mutating ? "true" : "false";
+
+        // Phase 33: cross-shard query fields
+        json += ",\"order_by\":\"";
+        for (char c : meta.order_by_column) {
+            if (c == '"') json += "\\\"";
+            else if (c == '\\') json += "\\\\";
+            else json += c;
+        }
+        json += "\",\"order_by_desc\":";
+        json += meta.order_by_desc ? "true" : "false";
+        json += ",\"limit\":";
+        json += std::to_string(meta.limit);
+        json += ",\"group_by\":[";
+        for (size_t i = 0; i < meta.group_by_columns.size(); i++) {
+            if (i > 0) json += ",";
+            json += "\"";
+            for (char c : meta.group_by_columns[i]) {
+                if (c == '"') json += "\\\"";
+                else if (c == '\\') json += "\\\\";
+                else json += c;
+            }
+            json += "\"";
+        }
+        json += "],\"has_aggregates\":";
+        json += meta.has_aggregates ? "true" : "false";
+        json += ",\"has_joins\":";
+        json += meta.has_joins ? "true" : "false";
+        json += ",\"aggregates\":[";
+        for (size_t i = 0; i < meta.aggregates.size(); i++) {
+            if (i > 0) json += ",";
+            json += "{\"func\":\"";
+            json += meta.aggregates[i].func;
+            json += "\",\"column\":\"";
+            for (char c : meta.aggregates[i].column) {
+                if (c == '"') json += "\\\"";
+                else if (c == '\\') json += "\\\\";
+                else json += c;
+            }
+            json += "\",\"distinct\":";
+            json += meta.aggregates[i].distinct ? "true" : "false";
+            json += "}";
+        }
+        json += "]";
+
         json += ",\"error\":\"";
         for (char c : meta.error) {
             if (c == '"') json += "\\\"";

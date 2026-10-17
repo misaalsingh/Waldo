@@ -211,3 +211,113 @@ func TestTransactionNoTables(t *testing.T) {
 		}
 	}
 }
+
+// Phase 33 tests
+
+func TestOrderByMetadata(t *testing.T) {
+	meta, err := Extract("SELECT * FROM users ORDER BY name DESC")
+	if err != nil {
+		t.Fatalf("Extract error: %v", err)
+	}
+	if meta.OrderByColumn != "name" {
+		t.Errorf("OrderByColumn = %q, want %q", meta.OrderByColumn, "name")
+	}
+	if !meta.OrderByDesc {
+		t.Error("OrderByDesc = false, want true")
+	}
+}
+
+func TestOrderByASC(t *testing.T) {
+	meta, err := Extract("SELECT * FROM users ORDER BY age")
+	if err != nil {
+		t.Fatalf("Extract error: %v", err)
+	}
+	if meta.OrderByColumn != "age" {
+		t.Errorf("OrderByColumn = %q, want %q", meta.OrderByColumn, "age")
+	}
+	if meta.OrderByDesc {
+		t.Error("OrderByDesc = true, want false")
+	}
+}
+
+func TestLimitMetadata(t *testing.T) {
+	meta, err := Extract("SELECT * FROM users LIMIT 10")
+	if err != nil {
+		t.Fatalf("Extract error: %v", err)
+	}
+	if meta.Limit != 10 {
+		t.Errorf("Limit = %d, want 10", meta.Limit)
+	}
+}
+
+func TestNoLimitMetadata(t *testing.T) {
+	meta, err := Extract("SELECT * FROM users")
+	if err != nil {
+		t.Fatalf("Extract error: %v", err)
+	}
+	if meta.Limit != -1 {
+		t.Errorf("Limit = %d, want -1", meta.Limit)
+	}
+}
+
+func TestGroupByMetadata(t *testing.T) {
+	meta, err := Extract("SELECT dept, COUNT(*) FROM employees GROUP BY dept")
+	if err != nil {
+		t.Fatalf("Extract error: %v", err)
+	}
+	if len(meta.GroupByColumns) != 1 || meta.GroupByColumns[0] != "dept" {
+		t.Errorf("GroupByColumns = %v, want [dept]", meta.GroupByColumns)
+	}
+	if !meta.HasAggregates {
+		t.Error("HasAggregates = false, want true")
+	}
+}
+
+func TestAggregateMetadata(t *testing.T) {
+	meta, err := Extract("SELECT COUNT(*), SUM(salary) FROM employees")
+	if err != nil {
+		t.Fatalf("Extract error: %v", err)
+	}
+	if !meta.HasAggregates {
+		t.Error("HasAggregates = false, want true")
+	}
+	if len(meta.Aggregates) != 2 {
+		t.Fatalf("len(Aggregates) = %d, want 2", len(meta.Aggregates))
+	}
+	if meta.Aggregates[0].Func != "COUNT" || meta.Aggregates[0].Column != "*" {
+		t.Errorf("Aggregates[0] = {%q, %q}, want {COUNT, *}", meta.Aggregates[0].Func, meta.Aggregates[0].Column)
+	}
+	if meta.Aggregates[1].Func != "SUM" || meta.Aggregates[1].Column != "salary" {
+		t.Errorf("Aggregates[1] = {%q, %q}, want {SUM, salary}", meta.Aggregates[1].Func, meta.Aggregates[1].Column)
+	}
+}
+
+func TestHasJoinsMetadata(t *testing.T) {
+	meta, err := Extract("SELECT * FROM users JOIN orders ON users.id = orders.user_id")
+	if err != nil {
+		t.Fatalf("Extract error: %v", err)
+	}
+	if !meta.HasJoins {
+		t.Error("HasJoins = false, want true")
+	}
+}
+
+func TestNoJoinsMetadata(t *testing.T) {
+	meta, err := Extract("SELECT * FROM users")
+	if err != nil {
+		t.Fatalf("Extract error: %v", err)
+	}
+	if meta.HasJoins {
+		t.Error("HasJoins = true, want false")
+	}
+}
+
+func TestNoAggregatesMetadata(t *testing.T) {
+	meta, err := Extract("SELECT name, age FROM users")
+	if err != nil {
+		t.Fatalf("Extract error: %v", err)
+	}
+	if meta.HasAggregates {
+		t.Error("HasAggregates = true, want false")
+	}
+}
