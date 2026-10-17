@@ -72,10 +72,11 @@ func (sf *shardFollowers) count() int {
 type Leader struct {
 	proto.UnimplementedReplicationServer
 
-	mu            sync.RWMutex
-	walPaths      map[int]string          // shardID → WAL file path
-	sequencers    map[int]*Sequencer      // shardID → sequencer
+	mu             sync.RWMutex
+	walPaths       map[int]string          // shardID → WAL file path
+	sequencers     map[int]*Sequencer      // shardID → sequencer
 	shardFollowers map[int]*shardFollowers // shardID → per-shard follower channels
+	healthTracker  *HealthTracker          // tracks follower health via heartbeats
 }
 
 // NewLeader creates a new Leader instance.
@@ -84,7 +85,13 @@ func NewLeader() *Leader {
 		walPaths:       make(map[int]string),
 		sequencers:     make(map[int]*Sequencer),
 		shardFollowers: make(map[int]*shardFollowers),
+		healthTracker:  NewHealthTracker(),
 	}
+}
+
+// HealthTracker returns the leader's health tracker for external use (e.g., starting RefreshLoop).
+func (l *Leader) HealthTracker() *HealthTracker {
+	return l.healthTracker
 }
 
 // RegisterShard initializes a sequencer for a shard from its WAL file.
@@ -261,6 +268,87 @@ func (l *Leader) GetReplicationStatus(_ context.Context, req *proto.ReplicationS
 		LatestSequence: latestSeq,
 		NumFollowers:   int32(numFollowers),
 	}, nil
+}
+
+// Heartbeat implements the Replication.Heartbeat gRPC method.
+// Followers call this periodically to report their health and replication lag.
+func (l *Leader) Heartbeat(_ context.Context, req *proto.HeartbeatRequest) (*proto.HeartbeatResponse, error) {
+	shardSeqs := make(map[int]uint64, len(req.ShardSequences))
+	for sid, seq := range req.ShardSequences {
+		shardSeqs[int(sid)] = seq
+	}
+
+	l.healthTracker.RecordHeartbeat(req.NodeId, req.Address, shardSeqs)
+	return &proto.HeartbeatResponse{Accepted: true}, nil
+}
+
+// GetClusterHealth implements the Replication.GetClusterHealth gRPC method.
+// Returns health status for all known nodes including the leader itself.
+func (l *Leader) GetClusterHealth(_ context.Context, _ *proto.ClusterHealthRequest) (*proto.ClusterHealthResponse, error) {
+	// Collect leader sequences per shard
+	leaderSeqs := l.LeaderSequences()
+
+	// Get follower health snapshot
+	snapshot := l.healthTracker.GetHealthSnapshot(leaderSeqs)
+
+	nodes := make([]*proto.NodeHealth, 0, len(snapshot)+1)
+
+	// Add leader itself
+	leaderShardIDs := make([]int32, 0, len(l.sequencers))
+	leaderShardSeqs := make(map[int32]uint64, len(l.sequencers))
+	for sid := range l.sequencers {
+		leaderShardIDs = append(leaderShardIDs, int32(sid))
+		leaderShardSeqs[int32(sid)] = leaderSeqs[int(sid)]
+	}
+
+	nodes = append(nodes, &proto.NodeHealth{
+		NodeId:            "leader",
+		Address:           "", // filled in by caller if needed
+		Role:              "leader",
+		Status:            string(StatusHealthy),
+		ShardIds:          leaderShardIDs,
+		ShardSequences:    leaderShardSeqs,
+		LastHeartbeatUnix: time.Now().UnixMilli(),
+	})
+
+	// Add followers
+	for _, n := range snapshot {
+		shardIDs := make([]int32, 0, len(n.ShardSequences))
+		shardSeqs := make(map[int32]uint64, len(n.ShardSequences))
+		for sid, seq := range n.ShardSequences {
+			shardIDs = append(shardIDs, int32(sid))
+			shardSeqs[int32(sid)] = seq
+		}
+
+		nodes = append(nodes, &proto.NodeHealth{
+			NodeId:            n.NodeID,
+			Address:           n.Address,
+			Role:              "follower",
+			Status:            string(n.Status),
+			ShardIds:          shardIDs,
+			ShardSequences:    shardSeqs,
+			LastHeartbeatUnix: n.LastHeartbeat.UnixMilli(),
+		})
+	}
+
+	protoLeaderSeqs := make(map[int32]uint64, len(leaderSeqs))
+	for sid, seq := range leaderSeqs {
+		protoLeaderSeqs[int32(sid)] = seq
+	}
+
+	return &proto.ClusterHealthResponse{
+		Nodes:           nodes,
+		LeaderSequences: protoLeaderSeqs,
+	}, nil
+}
+
+// LeaderSequences returns the current sequence number for each shard.
+func (l *Leader) LeaderSequences() map[int]uint64 {
+	result := make(map[int]uint64, len(l.sequencers))
+	for sid, seq := range l.sequencers {
+		result[sid] = seq.Current()
+	}
+	return result
 }
 
 // LatestSequence returns the latest sequence number for a shard.

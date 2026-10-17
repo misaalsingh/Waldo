@@ -11,6 +11,8 @@ service VecDB {
 service Replication {
     rpc StreamWAL(StreamWALRequest) returns (stream WALEntry);
     rpc GetReplicationStatus(ReplicationStatusRequest) returns (ReplicationStatusResponse);
+    rpc Heartbeat(HeartbeatRequest) returns (HeartbeatResponse);
+    rpc GetClusterHealth(ClusterHealthRequest) returns (ClusterHealthResponse);
 }
 
 message QueryRequest {
@@ -43,4 +45,31 @@ message ReplicationStatusRequest {
 message ReplicationStatusResponse {
     uint64 latest_sequence = 1;
     int32 num_followers = 2;
+}
+
+message HeartbeatRequest {
+    string node_id = 1;
+    string address = 2;
+    map<int32, uint64> shard_sequences = 3;
+}
+
+message HeartbeatResponse {
+    bool accepted = 1;
+}
+
+message ClusterHealthRequest {}
+
+message NodeHealth {
+    string node_id = 1;
+    string address = 2;
+    string role = 3;
+    string status = 4;
+    repeated int32 shard_ids = 5;
+    map<int32, uint64> shard_sequences = 6;
+    int64 last_heartbeat_unix = 7;
+}
+
+message ClusterHealthResponse {
+    repeated NodeHealth nodes = 1;
+    map<int32, uint64> leader_sequences = 2;
 }

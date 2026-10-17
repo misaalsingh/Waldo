@@ -15,12 +15,16 @@ import (
 
 const reconnectDelay = 2 * time.Second
 
+const heartbeatInterval = 2 * time.Second
+
 // Follower connects to a leader and replicates WAL entries for each shard.
 type Follower struct {
 	leaderAddr string
 	executor   sharding.Executor
 	numShards  int
 	lastSeqs   map[int]uint64 // per-shard last replayed sequence
+	nodeID     string
+	address    string // self-reported listen address
 
 	mu     sync.Mutex
 	cancel context.CancelFunc
@@ -28,12 +32,15 @@ type Follower struct {
 
 // NewFollower creates a Follower that will stream from the given leader address.
 // lastSeqs maps shard ID → last replayed sequence (from local WAL files).
-func NewFollower(leaderAddr string, executor sharding.Executor, numShards int, lastSeqs map[int]uint64) *Follower {
+// nodeID and address identify this follower in heartbeats to the leader.
+func NewFollower(leaderAddr string, executor sharding.Executor, numShards int, lastSeqs map[int]uint64, nodeID, address string) *Follower {
 	return &Follower{
 		leaderAddr: leaderAddr,
 		executor:   executor,
 		numShards:  numShards,
 		lastSeqs:   lastSeqs,
+		nodeID:     nodeID,
+		address:    address,
 	}
 }
 
@@ -58,6 +65,9 @@ func (f *Follower) Start(ctx context.Context) error {
 		lastSeq := f.lastSeqs[shardID]
 		go f.streamShard(ctx, client, shardID, lastSeq)
 	}
+
+	// Start heartbeat sender
+	go f.sendHeartbeats(ctx, client)
 
 	fmt.Printf("replication: follower started, streaming from %s (%d shards)\n", f.leaderAddr, f.numShards)
 	return nil
@@ -88,6 +98,10 @@ func (f *Follower) streamShard(ctx context.Context, client proto.ReplicationClie
 		}
 		if newLastSeq > lastSeq {
 			lastSeq = newLastSeq
+			// Update shared lastSeqs for heartbeat reporting
+			f.mu.Lock()
+			f.lastSeqs[shardID] = lastSeq
+			f.mu.Unlock()
 		}
 
 		select {
@@ -144,9 +158,40 @@ func (f *Follower) streamOnce(ctx context.Context, client proto.ReplicationClien
 func (f *Follower) LastSequences() map[int]uint64 {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	copy := make(map[int]uint64, len(f.lastSeqs))
+	cp := make(map[int]uint64, len(f.lastSeqs))
 	for k, v := range f.lastSeqs {
-		copy[k] = v
+		cp[k] = v
 	}
-	return copy
+	return cp
+}
+
+// sendHeartbeats periodically sends heartbeat RPCs to the leader.
+func (f *Follower) sendHeartbeats(ctx context.Context, client proto.ReplicationClient) {
+	ticker := time.NewTicker(heartbeatInterval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			seqs := f.LastSequences()
+			protoSeqs := make(map[int32]uint64, len(seqs))
+			for sid, seq := range seqs {
+				protoSeqs[int32(sid)] = seq
+			}
+
+			_, err := client.Heartbeat(ctx, &proto.HeartbeatRequest{
+				NodeId:         f.nodeID,
+				Address:        f.address,
+				ShardSequences: protoSeqs,
+			})
+			if err != nil {
+				if ctx.Err() != nil {
+					return
+				}
+				fmt.Printf("replication: heartbeat error: %v\n", err)
+			}
+		}
+	}
 }

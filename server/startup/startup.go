@@ -469,6 +469,12 @@ func StartServer(cfg Config) error {
 	if leader != nil {
 		replication.RegisterReplicationService(srv, leader)
 		fmt.Println("replication: leader service registered")
+
+		// Start health tracker refresh loop (cancelled on server shutdown)
+		healthCtx, healthCancel := context.WithCancel(context.Background())
+		defer healthCancel()
+		go leader.HealthTracker().RefreshLoop(healthCtx, replication.DefaultRefreshInterval, leader.LeaderSequences)
+		fmt.Println("replication: health tracker started")
 	}
 
 	go func() {
@@ -507,7 +513,12 @@ func StartServer(cfg Config) error {
 			lastSeqs[i] = se.ShardLastSequence(i)
 		}
 
-		follower = replication.NewFollower(clusterCfg.LeaderAddress, exec, clusterCfg.NumShards, lastSeqs)
+		nodeID := clusterCfg.NodeID
+		if nodeID == "" {
+			nodeID = fmt.Sprintf("follower-%s", cfg.Port)
+		}
+		nodeAddr := fmt.Sprintf("localhost:%s", cfg.Port)
+		follower = replication.NewFollower(clusterCfg.LeaderAddress, exec, clusterCfg.NumShards, lastSeqs, nodeID, nodeAddr)
 		if err := follower.Start(context.Background()); err != nil {
 			fmt.Fprintf(os.Stderr, "follower start error: %v\n", err)
 			// Don't fail — server can still serve cached reads

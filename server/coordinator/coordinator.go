@@ -29,6 +29,8 @@ type Coordinator struct {
 	shardLeaders    map[int]string     // shardID -> leader address
 	shardReplicas   map[int][]string   // shardID -> all replica addresses (leader + followers)
 	replicaCounters map[int]*atomic.Uint64 // shardID -> round-robin counter
+
+	health *HealthMonitor // background health monitor
 }
 
 // NewCoordinator creates a Coordinator from config. It connects to all nodes
@@ -58,6 +60,10 @@ func NewCoordinator(cfg *CoordinatorConfig) (*Coordinator, error) {
 
 	// Learn existing table schemas from shard 0 leader
 	c.learnSchema()
+
+	// Start health monitor
+	c.health = NewHealthMonitor(pool, cfg, c.shardLeaders)
+	c.health.Start(context.Background())
 
 	return c, nil
 }
@@ -390,7 +396,20 @@ func (c *Coordinator) forwardToReplica(ctx context.Context, shardID int, sql str
 }
 
 // nextReplica returns the next replica address for a shard using round-robin.
+// Prefers health-aware routing when the health monitor has data; falls back to
+// the static replica list otherwise.
 func (c *Coordinator) nextReplica(shardID int) string {
+	// Try health-aware routing first
+	if c.health != nil && c.health.HasData() {
+		healthy := c.health.GetHealthyReplicas(shardID)
+		if len(healthy) > 0 {
+			counter := c.replicaCounters[shardID]
+			idx := counter.Add(1) - 1
+			return healthy[idx%uint64(len(healthy))]
+		}
+	}
+
+	// Fall back to static list
 	replicas := c.shardReplicas[shardID]
 	if len(replicas) == 0 {
 		return ""
@@ -410,6 +429,14 @@ func (c *Coordinator) shardKeyFor(table string) string {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	return c.tableKeys[table]
+}
+
+// GetClusterHealth returns the combined health view from the monitor.
+func (c *Coordinator) GetClusterHealth() []NodeHealthState {
+	if c.health == nil {
+		return nil
+	}
+	return c.health.GetAllNodeHealth()
 }
 
 // Close shuts down the coordinator and closes all connections.
