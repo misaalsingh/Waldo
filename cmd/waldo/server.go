@@ -109,6 +109,10 @@ func runServerForeground() {
 	// Pass models registry path
 	cmd.Env = append(cmd.Env, "WALDO_MODELS_PATH="+modelsPath())
 
+	// Pass cluster config path
+	clusterCfg := clusterConfigPath()
+	cmd.Env = append(cmd.Env, "WALDO_CLUSTER_CONFIG="+clusterCfg)
+
 	// Pass TLS config
 	if tlsCert := GetConfigValue("tls-cert"); tlsCert != "" {
 		cmd.Env = append(cmd.Env, "VECDB_TLS_CERT="+tlsCert)
