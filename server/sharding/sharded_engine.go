@@ -256,12 +256,24 @@ func (se *ShardedEngine) executeRead(sql string, meta router.QueryMetadata) (str
 		}
 	}
 
+	// Cross-shard JOIN detection: if scatter-gathering with multiple tables, reject
+	if len(meta.Tables) > 1 {
+		return "Error: cross-shard JOIN not supported. Filter both tables by the same shard key, or query a single shard.", true
+	}
+
 	// Scatter-gather: execute on all shards, merge results
-	return se.scatterGather(sql)
+	return se.scatterGather(sql, meta)
 }
 
 // scatterGather executes a query on all shards and merges the results.
-func (se *ShardedEngine) scatterGather(sql string) (string, bool) {
+func (se *ShardedEngine) scatterGather(sql string, meta router.QueryMetadata) (string, bool) {
+	// AVG rewrite: replace AVG(col) with SUM(col), COUNT(col) for correct cross-shard aggregation
+	avgRewrite := RewriteAVGQuery(sql, meta)
+	execSQL := sql
+	if avgRewrite != nil {
+		execSQL = avgRewrite.RewrittenSQL
+	}
+
 	results := make([]string, se.numShards)
 	errors := make([]bool, se.numShards)
 
@@ -270,7 +282,7 @@ func (se *ShardedEngine) scatterGather(sql string) (string, bool) {
 		wg.Add(1)
 		go func(idx int) {
 			defer wg.Done()
-			results[idx], errors[idx] = se.shards[idx].Execute(sql)
+			results[idx], errors[idx] = se.shards[idx].Execute(execSQL)
 		}(i)
 	}
 	wg.Wait()
@@ -282,7 +294,12 @@ func (se *ShardedEngine) scatterGather(sql string) (string, bool) {
 		}
 	}
 
-	merged := MergeResults(results)
+	// If AVG was rewritten, use specialized merge
+	if avgRewrite != nil {
+		return MergeAVGResults(results, avgRewrite, meta), false
+	}
+
+	merged := MergeResultsWithMeta(results, meta)
 	return merged, false
 }
 
