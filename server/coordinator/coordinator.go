@@ -273,12 +273,27 @@ func (c *Coordinator) executeRead(ctx context.Context, sql string, meta router.Q
 		}
 	}
 
+	// Cross-shard JOIN detection: if scatter-gathering with multiple tables, reject
+	if len(meta.Tables) > 1 {
+		return &proto.QueryResponse{
+			Result:  "Error: cross-shard JOIN not supported. Filter both tables by the same shard key, or query a single shard.",
+			IsError: true,
+		}, nil
+	}
+
 	// Scatter-gather: query one replica per shard in parallel, merge results
-	return c.scatterGather(ctx, sql)
+	return c.scatterGather(ctx, sql, meta)
 }
 
 // scatterGather executes a query on one replica per shard and merges the results.
-func (c *Coordinator) scatterGather(ctx context.Context, sql string) (*proto.QueryResponse, error) {
+func (c *Coordinator) scatterGather(ctx context.Context, sql string, meta router.QueryMetadata) (*proto.QueryResponse, error) {
+	// AVG rewrite: replace AVG(col) with SUM(col), COUNT(col) for correct cross-shard aggregation
+	avgRewrite := sharding.RewriteAVGQuery(sql, meta)
+	execSQL := sql
+	if avgRewrite != nil {
+		execSQL = avgRewrite.RewrittenSQL
+	}
+
 	results := make([]string, c.numShards)
 	errors := make([]error, c.numShards)
 	isErrors := make([]bool, c.numShards)
@@ -295,7 +310,7 @@ func (c *Coordinator) scatterGather(ctx context.Context, sql string) (*proto.Que
 				return
 			}
 
-			resp, err := client.Execute(ctx, &proto.QueryRequest{Sql: sql})
+			resp, err := client.Execute(ctx, &proto.QueryRequest{Sql: execSQL})
 			if err != nil {
 				errors[shardID] = err
 				return
@@ -322,7 +337,13 @@ func (c *Coordinator) scatterGather(ctx context.Context, sql string) (*proto.Que
 		}
 	}
 
-	merged := sharding.MergeResults(results)
+	// If AVG was rewritten, use specialized merge
+	if avgRewrite != nil {
+		merged := sharding.MergeAVGResults(results, avgRewrite, meta)
+		return &proto.QueryResponse{Result: merged}, nil
+	}
+
+	merged := sharding.MergeResultsWithMeta(results, meta)
 	return &proto.QueryResponse{Result: merged}, nil
 }
 

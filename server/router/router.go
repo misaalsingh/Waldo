@@ -38,12 +38,35 @@ func (o OpType) String() string {
 	}
 }
 
+// AggInfo describes one SELECT expression's aggregate (if any).
+type AggInfo struct {
+	Func     string // "COUNT", "SUM", "AVG", "MIN", "MAX", "" for non-agg
+	Column   string
+	Distinct bool
+}
+
 // QueryMetadata holds the parsed classification of a SQL statement.
 type QueryMetadata struct {
 	Op               OpType
 	Tables           []string
 	EqualityBindings map[string]string
 	IsMutating       bool
+
+	// Phase 33: cross-shard query support
+	OrderByColumn  string
+	OrderByDesc    bool
+	Limit          int // -1 = no limit
+	GroupByColumns []string
+	HasAggregates  bool
+	HasJoins       bool
+	Aggregates     []AggInfo
+}
+
+// rawAggInfo matches the JSON aggregate entry from C++.
+type rawAggInfo struct {
+	Func     string `json:"func"`
+	Column   string `json:"column"`
+	Distinct bool   `json:"distinct"`
 }
 
 // rawMetadata matches the JSON returned by vecdb_extract_metadata.
@@ -52,7 +75,17 @@ type rawMetadata struct {
 	Tables     []string          `json:"tables"`
 	Bindings   map[string]string `json:"bindings"`
 	IsMutating bool              `json:"is_mutating"`
-	Error      string            `json:"error"`
+
+	// Phase 33 fields
+	OrderBy       string       `json:"order_by"`
+	OrderByDesc   bool         `json:"order_by_desc"`
+	Limit         int          `json:"limit"`
+	GroupBy       []string     `json:"group_by"`
+	HasAggregates bool         `json:"has_aggregates"`
+	HasJoins      bool         `json:"has_joins"`
+	Aggregates    []rawAggInfo `json:"aggregates"`
+
+	Error string `json:"error"`
 }
 
 // Extract parses a SQL string and returns structured metadata about the query.
@@ -98,11 +131,35 @@ func Extract(sql string) (QueryMetadata, error) {
 	if bindings == nil {
 		bindings = map[string]string{}
 	}
+	groupBy := raw.GroupBy
+	if groupBy == nil {
+		groupBy = []string{}
+	}
+
+	// Convert aggregates
+	var aggs []AggInfo
+	for _, ra := range raw.Aggregates {
+		aggs = append(aggs, AggInfo{
+			Func:     ra.Func,
+			Column:   ra.Column,
+			Distinct: ra.Distinct,
+		})
+	}
+	if aggs == nil {
+		aggs = []AggInfo{}
+	}
 
 	return QueryMetadata{
 		Op:               op,
 		Tables:           tables,
 		EqualityBindings: bindings,
 		IsMutating:       raw.IsMutating,
+		OrderByColumn:    raw.OrderBy,
+		OrderByDesc:      raw.OrderByDesc,
+		Limit:            raw.Limit,
+		GroupByColumns:   groupBy,
+		HasAggregates:    raw.HasAggregates,
+		HasJoins:         raw.HasJoins,
+		Aggregates:       aggs,
 	}, nil
 }
