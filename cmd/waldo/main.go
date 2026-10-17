@@ -31,6 +31,8 @@ func main() {
 		runImport(args)
 	case "cluster":
 		runCluster(args)
+	case "coordinator":
+		runCoordinator(args)
 	case "build":
 		runBuild()
 	case "version":
@@ -67,6 +69,9 @@ Commands:
   import <file> [flags]       Import CSV/JSON data into a table
   cluster init <num_shards>   Initialize a sharded cluster
   cluster status              Show cluster shard status
+  coordinator init <shards>   Create coordinator config
+  coordinator start [--port]  Start the coordinator proxy (default port: 50050)
+  coordinator status          Check connectivity to all nodes
   build                       Build the C++ engine (cmake --build build)
   version                     Print version information
 
