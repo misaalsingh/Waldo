@@ -3,8 +3,15 @@
 #include <vector>
 #include <random>
 #include <limits>
-#include <arm_neon.h>
 #include "euclidDistanceSquared.h"
+
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+    #include <arm_neon.h>
+    #define KMEANS_SIMD_NEON 1
+#elif defined(__SSE__) || defined(__x86_64__) || defined(_M_X64)
+    #include <immintrin.h>
+    #define KMEANS_SIMD_SSE 1
+#endif
 
 template <typename DistanceFunc>
 
@@ -104,13 +111,21 @@ class KMeans {
                     const float* vec_ptr = vec1 + i * dimensions;
                     float* sum_ptr = sums.data() + c * dimensions;
 
-                    // Accumulate 4 floats at a time with NEON
+                    // Accumulate 4 floats at a time with SIMD
                     int j = 0;
+#if defined(KMEANS_SIMD_NEON)
                     for (; j + 4 <= dimensions; j += 4) {
                         float32x4_t v = vld1q_f32(vec_ptr + j);
                         float32x4_t s = vld1q_f32(sum_ptr + j);
                         vst1q_f32(sum_ptr + j, vaddq_f32(s, v));
                     }
+#elif defined(KMEANS_SIMD_SSE)
+                    for (; j + 4 <= dimensions; j += 4) {
+                        __m128 v = _mm_loadu_ps(vec_ptr + j);
+                        __m128 s = _mm_loadu_ps(sum_ptr + j);
+                        _mm_storeu_ps(sum_ptr + j, _mm_add_ps(s, v));
+                    }
+#endif
                     // Scalar remainder
                     for (; j < dimensions; j++) {
                         sum_ptr[j] += vec_ptr[j];
@@ -121,17 +136,26 @@ class KMeans {
                     if (counts[c] > 0) {
                         float* cent_ptr = centroids.data() + c * dimensions;
                         float* sum_ptr = sums.data() + c * dimensions;
-                        float32x4_t count_vec = vdupq_n_f32((float)counts[c]);
+                        float inv_count = 1.0f / (float)counts[c];
 
                         // Divide 4 floats at a time
                         int j = 0;
+#if defined(KMEANS_SIMD_NEON)
+                        float32x4_t count_vec = vdupq_n_f32((float)counts[c]);
                         for (; j + 4 <= dimensions; j += 4) {
                             float32x4_t s = vld1q_f32(sum_ptr + j);
                             vst1q_f32(cent_ptr + j, vdivq_f32(s, count_vec));
                         }
+#elif defined(KMEANS_SIMD_SSE)
+                        __m128 inv_count_vec = _mm_set1_ps(inv_count);
+                        for (; j + 4 <= dimensions; j += 4) {
+                            __m128 s = _mm_loadu_ps(sum_ptr + j);
+                            _mm_storeu_ps(cent_ptr + j, _mm_mul_ps(s, inv_count_vec));
+                        }
+#endif
                         // Scalar remainder
                         for (; j < dimensions; j++) {
-                            cent_ptr[j] = sum_ptr[j] / counts[c];
+                            cent_ptr[j] = sum_ptr[j] * inv_count;
                         }
                     }
                 }
